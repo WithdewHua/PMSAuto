@@ -1031,11 +1031,17 @@ def main(src_dir=""):
                                 # get media info from file
                                 local_record = False
                                 write_record = True
+                                # 记录里没有 tmdb_id 时无法据此命名(记录里只有 tags/category),
+                                # 按"没有记录"处理:否则会卡在"有记录所以不查询 TMDB"与
+                                # "没有 tmdb_id 所以用不了"之间,最终 Renaming failed。
+                                # 典型场景:skip_upload 写入的记录,之后加 force_upload 想上传。
+                                record_usable = False
                                 if media_info_rslt:
                                     local_record = True
                                     write_record = False
                                     tmdb_name = media_info_rslt.get("tmdb_name")
                                     tmdb_id = media_info_rslt.get("tmdb_id")
+                                    record_usable = bool(tmdb_id)
                                     record_tags = media_info_rslt.get("tags", [])
                                     # 除了 tmdb_name 和 tmdb_id 其他都需要重新获取
                                     tmdb_info = (
@@ -1103,7 +1109,7 @@ def main(src_dir=""):
                                 # tmdb 与记录中 tmdb 一致，直接用之前的 tmdb_name
                                 if (
                                     tmdb_id
-                                    and local_record
+                                    and record_usable
                                     and str(tmdb_id)
                                     == str(media_info_rslt.get("tmdb_id", ""))
                                 ):
@@ -1128,9 +1134,9 @@ def main(src_dir=""):
                                         write_record = True
                                 # 没有记录，或者 tag 的 tmdb_id 发生变化
                                 elif tmdb_id and (
-                                    not local_record
+                                    not record_usable
                                     or (
-                                        local_record
+                                        record_usable
                                         and str(tmdb_id) not in ",".join(record_tags)
                                     )
                                 ):
@@ -1163,7 +1169,7 @@ def main(src_dir=""):
                                         season=season,
                                         query_flag=query_flag,
                                         is_movie=is_movie,
-                                        local_record=local_record,
+                                        local_record=record_usable,
                                         year_known=year_known,
                                         year_tag=year_tag,
                                         tmdb_name=tmdb_name,
@@ -1290,19 +1296,34 @@ def main(src_dir=""):
                                     if re.search(r"-HHWEB|LeagueCD", torrent.name):
                                         tags.append("format")
                                     save_path = "Music"
+                                    singer = ""
                                     # 对于种子名在 [] 中包含歌手名-专辑名
                                     if "format" in tags:
                                         singer_album_match = re.search(
                                             r"^\[(.*?)\]", torrent.name
                                         )
-                                        if singer_album_match:
-                                            singer_album = singer_album_match.group(1)
+                                        singer_album = (
+                                            singer_album_match.group(1)
+                                            if singer_album_match
+                                            else torrent.name
+                                        )
+                                        if "-" in singer_album:
                                             singer, album = singer_album.split("-", 1)
+                                            singer = singer.strip()
+                                            album = album.strip()
+                                            save_name = f"{singer}/{album}"
                                         else:
-                                            singer, album = torrent.name.split("-", 1)
-                                        singer = singer.strip()
-                                        album = album.strip()
-                                        save_name = f"{singer}/{album}"
+                                            # 名字里没有 "-" 就拆不出歌手/专辑:
+                                            # 保持整名入库,但要提醒人工处理
+                                            logger.error(
+                                                f"Can not split singer/album from "
+                                                f"{torrent.name}, saving it as a whole"
+                                            )
+                                            notifier.add(
+                                                "failed",
+                                                torrent.name,
+                                                '音乐种子名里没有 "-",拆不出歌手/专辑,已按整名入库',
+                                            )
 
                             # 根据分类/年份来决定 GD/挂载点等
                             library, configs, year = select_library_and_configs(
@@ -1358,7 +1379,7 @@ def main(src_dir=""):
                             # music handle
                             elif category == "Music":
                                 media_type = "music"  # todo
-                                if "format" in tags:
+                                if "format" in tags and singer:
                                     dst_base_path += f"/{singer}"
                             else:
                                 handle_flag = False

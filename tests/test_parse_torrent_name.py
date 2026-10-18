@@ -238,8 +238,11 @@ class TestAnime:
         )
         assert without_group.media_info_match_key == "Anime_Black Butler_2024_S04"
 
-    def test_anime_season_from_brackets_is_none(self):
-        """``[04]`` 这种写法 anitopy 不给 anime_season,于是季数段被跳过"""
+    def test_anime_episode_number_in_brackets_is_not_a_season(self):
+        """``[04]`` 是集数不是季数:anitopy 不给 anime_season,季数段被跳过
+
+        要 ``S04`` 或 ``[S04]`` 才会被当成季数。
+        """
         parsed = parse(
             "[Airota&VCB-Studio] Black Butler [04][2024][1080p]", category="Anime"
         )

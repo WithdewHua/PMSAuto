@@ -236,12 +236,13 @@ class TestHappyPath:
         assert "葬送的芙莉莲" not in queried
         assert "Frieren" not in queried
 
-    def test_anime_bracketed_season_is_not_detected(self, api, run_main):
-        """``[04]`` 这种写法 anitopy 不给 anime_season:季数为空 -> Renaming failed
+    def test_anime_episode_number_in_brackets_is_not_a_season(self, api, run_main):
+        """``[04]`` 是集数不是季数:季数为空 -> Renaming failed
 
-        既有行为:剧集没有季数时不自动上传(见 tests/test_parse_torrent_name.py
-        里对 ``season is None`` 的说明)。
+        ``[04]`` 这种方括号写法指的是集数(anitopy 也不给 anime_season,要 ``S04``
+        或 ``[S04]`` 才给)。季数拿不到时剧集不自动上传,避免传错季目录。
         """
+
         api.tv_search["Black Butler"] = [tv_result(50712, "Black Butler")]
         api.tv_details["50712"] = tv_details(
             name="Black Butler",
@@ -395,6 +396,56 @@ class TestNoQueryCategories:
         # LeagueCD 触发 format 标签 → 按第一个 "-" 切成 歌手/专辑
         assert result.upload_dests == ["GD-Music:/Music/Some/Artist-Album-LeagueCD.mkv"]
         assert result.media_handle_calls[0]["dst_path"] == "/Media/Music/Some"
+
+    def test_music_bracket_singer_album(self, api, run_main):
+        """名字以 ``[歌手-专辑]`` 开头时用方括号里的内容,而不是整个种子名"""
+        result = run_main(
+            FakeTorrent("[Singer-Album]2024.LeagueCD.mkv", category="Music")
+        )
+
+        assert result.exceptions == []
+        assert result.upload_dests == ["GD-Music:/Music/Singer/Album"]
+        assert result.media_handle_calls[0]["dst_path"] == "/Media/Music/Singer"
+
+    def test_music_singer_album_are_stripped(self, api, run_main):
+        """歌手/专辑名两边的空格会去掉(否则目录名会带空格)"""
+        result = run_main(
+            FakeTorrent("Some Artist - Album Name-LeagueCD.mkv", category="Music")
+        )
+
+        assert result.exceptions == []
+        assert result.upload_dests == [
+            "GD-Music:/Music/Some Artist/Album Name-LeagueCD.mkv"
+        ]
+        assert result.media_handle_calls[0]["dst_path"] == "/Media/Music/Some Artist"
+
+    def test_music_without_dash_uses_whole_name_and_notifies(self, api, run_main):
+        """名字里没有 "-" 时拆不出歌手/专辑:按整名入库,但要通知人工处理
+
+        以前这里直接 ``split("-", 1)`` 会抛 ValueError,被外层 except 吞掉后
+        种子静默跳过(只有一条 error 日志)。
+        """
+        result = run_main(FakeTorrent("Some.Album.2024.LeagueCD.mkv", category="Music"))
+
+        assert result.exceptions == []
+        # 不抛异常,仍然上传
+        assert result.upload_dests == ["GD-Music:/Music/Some.Album.2024.LeagueCD.mkv"]
+        # 拆不出歌手,所以 dst 不带歌手子目录
+        assert result.media_handle_calls[0]["dst_path"] == "/Media/Music"
+        # 但必须通知,不能静默
+        assert "处理失败 1" in result.tg_texts[0]
+        assert "拆不出歌手/专辑" in result.tg_texts[0]
+
+    def test_music_bracket_without_dash_uses_whole_name(self, api, run_main):
+        """``[SingerAlbum]`` 里也没有 "-":同样按整名入库并通知"""
+        result = run_main(
+            FakeTorrent("[SingerAlbum]2024.LeagueCD.mkv", category="Music")
+        )
+
+        assert result.exceptions == []
+        assert result.upload_dests == ["GD-Music:/Music/[SingerAlbum]2024.LeagueCD.mkv"]
+        assert result.media_handle_calls[0]["dst_path"] == "/Media/Music"
+        assert "拆不出歌手/专辑" in result.tg_texts[0]
 
     def test_no_query_tag_skips_tmdb(self, api, run_main):
         """no_query 标签:即使 TVShows 也不查 TMDB"""
@@ -620,13 +671,12 @@ class TestSkipConditions:
             "GD-TVShows2:/Inbox/TVShows/Slow Horses (2022) {tmdb-95480}/Season 01"
         ]
 
-    def test_force_upload_with_record_lacking_tmdb_id_fails(self, api, run_main):
-        """记录里没有 tmdb_id 时,force_upload 也救不回来
+    def test_force_upload_with_record_lacking_tmdb_id_requeries(self, api, run_main):
+        """记录里没有 tmdb_id 时按"没有记录"处理,重新查 TMDB
 
         skip_upload 写进记录的是 ``{"tags": [...], "category": ...}``,不含 tmdb_id;
-        而查询分支的条件是 ``query_flag and not local_record``,记录存在就不再查 TMDB,
-        于是 tmdb_name 一直是空 -> 走 Renaming failed。
-        要上传只能先删掉这条记录。
+        如果把它当成"有记录"就会卡在"有记录所以不查询 TMDB"与"没有 tmdb_id
+        所以用不了"之间,最终 Renaming failed。所以这种记录不箦可用记录。
         """
         setup_tv(
             api,
@@ -650,9 +700,14 @@ class TestSkipConditions:
         )
 
         assert result.exceptions == []
-        assert api.tv_search_calls == []
-        assert result.uploads == []
-        assert "处理失败 1" in result.tg_texts[0]
+        # 重新按标题查了 TMDB
+        assert {"query": "Slow Horses", "first_air_date_year": 2022} in (
+            api.tv_search_calls
+        )
+        assert result.upload_dests == [
+            "GD-TVShows2:/Inbox/TVShows/Slow Horses (2022) {tmdb-95480}/Season 01"
+        ]
+        assert result.tagged_tags == [["up_done"]]
 
     def test_up_done_without_no_seed_does_nothing(self, api, run_main):
         """up_done 但没有 no_seed:什么都不做(继续做种)"""
@@ -763,6 +818,73 @@ class TestRecordReuse:
 
         assert result.exceptions == []
         # 没有按标题查询(只按 id 查了详情)
+        assert api.tv_search_calls == []
+        assert result.upload_dests == [
+            "GD-TVShows2:/Inbox/TVShows/Slow Horses (2022) {tmdb-95480}/Season 01"
+        ]
+
+    def test_record_with_tmdb_id_reuses_stored_name(self, api, run_main):
+        """记录里有 tmdb_id 且没有 T 标签时,直接用记录里存的 tmdb_name
+
+        锁定"有 tmdb_id 的记录算可用记录":如果把它也当成不可用,就会走
+        "按 id 查详情"分支而用 TMDB 当前的名字覆盖记录里的名字。
+        """
+        # TMDB 现在返回的名字与记录里的不同(比如剧集被改名)
+        api.tv_details["95480"] = tv_details(
+            name="Slow Horses Renamed",
+            original_name="Slow Horses Renamed",
+            first_air_date="2022-04-01",
+            seasons=[season_entry(1, "2022-04-01", 6)],
+        )
+
+        result = run_main(
+            FakeTorrent("Slow.Horses.S01.2022.1080p.WEB-DL", tags="A-test"),
+            records={
+                "TVShows_Slow Horses _2022_S01_DL": {
+                    "tags": ["A-test"],
+                    "category": "TVShows",
+                    "tmdb_name": "Slow Horses (2022) {tmdb-95480}",
+                    "tmdb_id": "95480",
+                }
+            },
+        )
+
+        assert result.exceptions == []
+        assert api.tv_search_calls == []
+        # 用的是记录里的名字,不是 TMDB 当前的名字
+        assert result.upload_dests == [
+            "GD-TVShows2:/Inbox/TVShows/Slow Horses (2022) {tmdb-95480}/Season 01"
+        ]
+
+    def test_record_with_t_tag_but_no_tmdb_id_queries_by_id(self, api, run_main):
+        """记录里只有 T 标签、没有 tmdb_id 字段时,按 T 标签的 id 查详情
+
+        ``skip_upload`` 写记录时会把种子上的标签一起存进去,所以会出现
+        ``tags`` 里含 ``T95480`` 但 ``tmdb_id`` 字段为空的记录。这种记录同样
+        不算可用记录,否则会卡在"有记录所以不查询"上 -> Renaming failed。
+        """
+        api.tv_details["95480"] = tv_details(
+            name="Slow Horses",
+            original_name="Slow Horses",
+            first_air_date="2022-04-01",
+            seasons=[season_entry(1, "2022-04-01", 6)],
+        )
+
+        result = run_main(
+            FakeTorrent(
+                "Slow.Horses.S01.2022.1080p.WEB-DL",
+                tags="A-test, T95480, force_upload",
+            ),
+            records={
+                "TVShows_Slow Horses _2022_S01_DL": {
+                    "tags": ["T95480", "skip_upload"],
+                    "category": "TVShows",
+                }
+            },
+        )
+
+        assert result.exceptions == []
+        # 按 id 查了详情(记录里的 T 标签),没有按标题搜索
         assert api.tv_search_calls == []
         assert result.upload_dests == [
             "GD-TVShows2:/Inbox/TVShows/Slow Horses (2022) {tmdb-95480}/Season 01"
