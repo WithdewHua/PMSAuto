@@ -8,7 +8,9 @@
 - 这个文件测 main() 的整体流程与分支
 """
 
-from qb_fakes import FakeTorrent
+from typing import ClassVar
+
+from qb_fakes import FakeQbt, FakeTorrent
 
 import src.qb_rclone_auto_upload as app
 from tmdb_fakes import (
@@ -962,6 +964,317 @@ class TestFileListChecks:
             for cmd in calls
         )
         assert result.tagged_tags == [["up_done"]]
+
+
+class TestUploadPathResolution:
+    """上传路径与文件列表的细节(这些点出错会静默传错/漏传文件)"""
+
+    def test_missing_rclone_config_skips_torrent(self, api, run_main, monkeypatch):
+        """配置里没有 rclone 远端:跳过该种子,不做上传也不整理本地文件"""
+        setup_tv(
+            api,
+            95480,
+            "Slow Horses",
+            "2022-04-01",
+            [season_entry(1, "2022-04-01", 6)],
+        )
+        # 把 TVShows 的配置改成没有 rclone 字段
+        monkeypatch.setitem(
+            app.CATEGORY_SETTINGS_MAPPING,
+            "TVShows",
+            [((None, None), {"local": "TVShows", "mount_point": "/Media2"})],
+        )
+
+        result = run_main(FakeTorrent("Slow.Horses.S01.2022.1080p.WEB-DL"))
+
+        assert result.exceptions == []
+        assert result.uploads == []
+        assert result.handled_srcs == []
+        assert result.tagged_tags == []
+
+    def test_get_file_list_failure_skips_torrent(self, api, run_main):
+        """读挂载点文件列表失败:跳过,不尝试上传"""
+        setup_tv(
+            api,
+            95480,
+            "Slow Horses",
+            "2022-04-01",
+            [season_entry(1, "2022-04-01", 6)],
+        )
+
+        result = run_main(
+            FakeTorrent("Slow.Horses.S01.2022.1080p.WEB-DL"),
+            get_file_list=lambda path: (False, "mount not ready"),
+        )
+
+        assert result.exceptions == []
+        assert result.uploads == []
+        assert result.handled_srcs == []
+        assert "读取文件列表失败" in result.tg_texts[0]
+
+    def test_zero_priority_files_are_excluded(self, api, run_main):
+        """priority=0 的文件不参与"文件是否就绪"的比对
+
+        这类文件是用户手动取消下载的(比如 Sample),挂载点上没有它们也不该
+        阻止上传。
+        """
+        setup_tv(
+            api,
+            95480,
+            "Slow Horses",
+            "2022-04-01",
+            [season_entry(1, "2022-04-01", 6)],
+        )
+        torrent = FakeTorrent(
+            "Slow.Horses.S01.2022.1080p.WEB-DL",
+            files=[
+                {
+                    "name": "Slow.Horses.S01.2022.1080p.WEB-DL/E01.mkv",
+                    "size": 10**9,
+                    "priority": 1,
+                },
+                {
+                    "name": "Slow.Horses.S01.2022.1080p.WEB-DL/E02.mkv",
+                    "size": 10**9,
+                    "priority": 1,
+                },
+                # 被取消下载的文件,挂载点上不存在
+                {
+                    "name": "Slow.Horses.S01.2022.1080p.WEB-DL/extras.mkv",
+                    "size": 10**9,
+                    "priority": 0,
+                },
+            ],
+        )
+
+        result = run_main(torrent, files=["E01.mkv", "E02.mkv"])
+
+        assert result.exceptions == []
+        assert result.upload_dests == [
+            "GD-TVShows2:/Inbox/TVShows/Slow Horses (2022) {tmdb-95480}/Season 01"
+        ]
+
+    def test_dollar_sign_is_escaped_in_src_path(self, api, run_main):
+        """src_path 里的 $ 要转义(否则 rclone 的 files-from 会被当成变量)"""
+        setup_tv(
+            api,
+            95480,
+            "Slow Horses",
+            "2022-04-01",
+            [season_entry(1, "2022-04-01", 6)],
+        )
+        torrent = FakeTorrent(
+            "Slow.Horses.S01.2022.1080p.WEB-DL",
+            content_path="/Media2/Inbox/TVShows/A$B/Slow.Horses.S01.2022.1080p.WEB-DL",
+        )
+
+        result = run_main(torrent)
+
+        assert result.exceptions == []
+        assert result.upload_srcs == [
+            "/Media2/Inbox/TVShows/A\\$B/Slow.Horses.S01.2022.1080p.WEB-DL"
+        ]
+
+    def test_src_dir_remaps_container_path_to_host_path(self, api, run_main):
+        """src_dir 形如 /host:/container:把容器内路径换成宿主机路径"""
+        setup_tv(
+            api,
+            95480,
+            "Slow Horses",
+            "2022-04-01",
+            [season_entry(1, "2022-04-01", 6)],
+        )
+        torrent = FakeTorrent(
+            "Slow.Horses.S01.2022.1080p.WEB-DL",
+            content_path="/Media2/Inbox/TVShows/Slow.Horses.S01.2022.1080p.WEB-DL",
+        )
+
+        result = run_main(torrent, src_dir="/mnt/host:/Media2")
+
+        assert result.exceptions == []
+        assert result.upload_srcs == [
+            "/mnt/host/Inbox/TVShows/Slow.Horses.S01.2022.1080p.WEB-DL"
+        ]
+
+    def test_single_file_has_no_files_from(self, api, run_main):
+        """单文件种子不给 rclone 传 files_from"""
+        setup_tv(
+            api,
+            95480,
+            "Slow Horses",
+            "2022-04-01",
+            [season_entry(1, "2022-04-01", 6)],
+        )
+
+        result = run_main(FakeTorrent("Slow.Horses.S01.2022.1080p.WEB-DL"), isfile=True)
+
+        assert result.exceptions == []
+        assert len(result.uploads) == 1
+        assert result.uploads[0]["files_from"] is None
+
+    def test_folder_passes_files_from(self, api, run_main):
+        """文件夹种子把待传文件列表写进 /tmp 并传给 rclone"""
+        setup_tv(
+            api,
+            95480,
+            "Slow Horses",
+            "2022-04-01",
+            [season_entry(1, "2022-04-01", 6)],
+        )
+
+        result = run_main(FakeTorrent("Slow.Horses.S01.2022.1080p.WEB-DL"))
+
+        assert result.exceptions == []
+        assert result.uploads[0]["files_from"].startswith("/tmp/files_from_")
+
+    def test_sample_purge_failure_is_notified(self, api, run_main):
+        """purge Sample 失败也要通知"""
+        setup_tv(
+            api,
+            95480,
+            "Slow Horses",
+            "2022-04-01",
+            [season_entry(1, "2022-04-01", 6)],
+        )
+
+        class _WithSample:
+            returncode = 0
+            stdout = "Sample/sample.mkv\nE01.mkv\n"
+
+        class _PurgeFailed:
+            returncode = 1
+            stdout = ""
+
+        def _run(cmd, **kwargs):
+            return (
+                _WithSample() if list(cmd[:2]) == ["rclone", "ls"] else _PurgeFailed()
+            )
+
+        result = run_main(
+            FakeTorrent("Slow.Horses.S01.2022.1080p.WEB-DL"), subprocess_run=_run
+        )
+
+        assert result.exceptions == []
+        assert "删除 Sample 目录失败" in result.tg_texts[0]
+        # purge 失败不影响打 up_done
+        assert result.tagged_tags == [["up_done"]]
+
+
+class TestUploadToGdriveReturnValues:
+    """直接调用 ``upload_to_gdrive`` 检查三种返回值
+
+    走 main() 只能观察到"有没有跳过",看不出 rclone 失败与成功的区别
+    (两者都会继续整理本地文件),所以这里直接断言返回值。
+    """
+
+    CONFIGS: ClassVar[dict] = {
+        "rclone": "GD-TVShows",
+        "local": "TVShows",
+        "mount_point": "/Media",
+    }
+
+    @staticmethod
+    def _call(monkeypatch, tmp_path, *, configs=None, rclone_error=None, ls_ok=True):
+        import src.qb_rclone_auto_upload as app
+
+        torrent = FakeTorrent("Slow.Horses.S01.2022.1080p.WEB-DL")
+        qbt = FakeQbt([torrent])
+        notifier = app.RoundNotifier()
+
+        def _auto_rclone(**kwargs):
+            if rclone_error is not None:
+                raise rclone_error
+
+        class _Ls:
+            returncode = 0 if ls_ok else 1
+            stdout = "E01.mkv\n" if ls_ok else ""
+
+        monkeypatch.setattr(app, "auto_rclone", _auto_rclone)
+        monkeypatch.setattr(
+            app, "get_file_list", lambda path: (True, ["E01.mkv", "E02.mkv", "E03.mkv"])
+        )
+        monkeypatch.setattr(app.os.path, "isfile", lambda path: False)
+        monkeypatch.setattr(app.subprocess, "run", lambda cmd, **kw: _Ls())
+
+        status = app.upload_to_gdrive(
+            qbt_client=qbt,
+            torrent=torrent,
+            notifier=notifier,
+            configs=TestUploadToGdriveReturnValues.CONFIGS
+            if configs is None
+            else configs,
+            category="TVShows",
+            library="TVShows",
+            save_path="Inbox/TVShows",
+            save_name="Slow Horses (2022) {tmdb-95480}",
+            src_dir="",
+            uuid="testuuid",
+            tags=["A-test"],
+        )
+        return status, qbt
+
+    def test_success_returns_done(self, monkeypatch, tmp_path):
+        status, qbt = self._call(monkeypatch, tmp_path)
+
+        assert status == app.UPLOAD_DONE
+        assert qbt.tagged == [("deadbeef" * 5, ["up_done"])]
+
+    def test_rclone_error_returns_failed(self, monkeypatch, tmp_path):
+        status, qbt = self._call(
+            monkeypatch, tmp_path, rclone_error=RuntimeError("403")
+        )
+
+        assert status == app.UPLOAD_FAILED
+        # 失败时不能打 up_done
+        assert qbt.tagged == []
+
+    def test_verification_failure_returns_skip(self, monkeypatch, tmp_path):
+        status, qbt = self._call(monkeypatch, tmp_path, ls_ok=False)
+
+        assert status == app.UPLOAD_SKIP
+        assert qbt.tagged == []
+
+    def test_missing_rclone_config_returns_skip(self, monkeypatch, tmp_path):
+        status, _ = self._call(
+            monkeypatch, tmp_path, configs={"local": "TVShows", "mount_point": "/Media"}
+        )
+
+        assert status == app.UPLOAD_SKIP
+
+    def test_no_seed_deletes_instead_of_tagging(self, monkeypatch, tmp_path):
+        import src.qb_rclone_auto_upload as app
+
+        torrent = FakeTorrent("Slow.Horses.S01.2022.1080p.WEB-DL")
+        qbt = FakeQbt([torrent])
+        monkeypatch.setattr(app, "auto_rclone", lambda **kwargs: None)
+        monkeypatch.setattr(
+            app, "get_file_list", lambda path: (True, ["E01.mkv", "E02.mkv", "E03.mkv"])
+        )
+        monkeypatch.setattr(app.os.path, "isfile", lambda path: False)
+
+        class _Ls:
+            returncode = 0
+            stdout = "E01.mkv\n"
+
+        monkeypatch.setattr(app.subprocess, "run", lambda cmd, **kw: _Ls())
+
+        status = app.upload_to_gdrive(
+            qbt_client=qbt,
+            torrent=torrent,
+            notifier=app.RoundNotifier(),
+            configs=self.CONFIGS,
+            category="TVShows",
+            library="TVShows",
+            save_path="Inbox/TVShows",
+            save_name="Slow Horses",
+            src_dir="",
+            uuid="testuuid",
+            tags=["A-test", "no_seed"],
+        )
+
+        assert status == app.UPLOAD_DONE
+        assert qbt.tagged == []
+        assert qbt.deleted == [{"delete_files": True, "torrent_hashes": "deadbeef" * 5}]
 
 
 # ---------------------------------------------------------------------------

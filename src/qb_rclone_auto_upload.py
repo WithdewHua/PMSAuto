@@ -84,6 +84,11 @@ TORRENT_YEAR_REGEX = re.compile(r"(?:^|[\.\s\[\(])((?:19|20)\d{2})(?=[\.\s\]\)]|
 # 季数/集数与 tmdb 不一致时打上的标签,人工确认后手动移除
 NEED_CONFIRM_TAG = "need_confirm"
 
+# upload_to_gdrive 的返回值
+UPLOAD_DONE = "done"  # 上传成功,已打 up_done 或已删除种子
+UPLOAD_FAILED = "failed"  # rclone 失败(调用方仍会继续整理本地文件)
+UPLOAD_SKIP = "skip"  # 缺配置或校验失败,跳过该种子等下一轮重试
+
 
 @dataclass
 class ParsedTorrentName:
@@ -400,6 +405,220 @@ def parse_torrent_name(torrent, category, tags):
         year_mismatch=year_mismatch,
         media_info_match_key=media_info_match_key,
     )
+
+
+def select_library_and_configs(
+    category, is_anime, is_variety, is_documentary, query_flag, tmdb_name, year
+):
+    """按分类/年份选出媒体库名与 GD/挂载点配置
+
+    从 main() 里搬出来的纯查表逻辑(原来嵌在 1061 行的 main 中)。
+
+    Args:
+        category: 种子的 qBittorrent 分类
+        is_anime / is_variety / is_documentary: TMDB 判定出的类型
+        query_flag: 是否查询过 TMDB(不查的分类直接取最后一条配置)
+        tmdb_name: TMDB 名称,形如 ``Slow Horses (2022) {tmdb-95480}``;
+            有值时用其中的年份覆盖种子名解析出的年份
+        year: 种子名解析出的年份
+
+    Returns:
+        ``(library, configs, year)``。``configs`` 为空表示这个分类没配置,
+        调用方需要跳过该种子。
+    """
+    library = category
+    if is_anime:
+        library = "Anime"
+    # 优先判断是否为综艺
+    elif is_variety:
+        library = "VarietyShows"
+    elif is_documentary:
+        library = "Documentary"
+
+    configs = {}
+    if query_flag:
+        if tmdb_name:
+            year = re.search(r"\s\((\d{4})\)\s", tmdb_name).group(1)
+        for (start_year, end_year), settings in CATEGORY_SETTINGS_MAPPING[library]:
+            if (start_year is None or start_year <= int(year)) and (
+                end_year is None or int(year) <= end_year
+            ):
+                configs = settings
+                break
+    else:
+        configs = CATEGORY_SETTINGS_MAPPING[library][-1][1]
+    return library, configs, year
+
+
+def upload_to_gdrive(
+    qbt_client,
+    torrent,
+    notifier,
+    configs,
+    category,
+    library,
+    save_path,
+    save_name,
+    src_dir,
+    uuid,
+    tags,
+):
+    """把种子内容上传到 Google Drive,并打 up_done(或删除种子)
+
+    从 main() 里搬出来的(原来嵌在 1061 行的 main 中,缩进 28 层)。
+
+    Returns:
+        UPLOAD_DONE   上传成功,已打 up_done 或已删除种子
+        UPLOAD_FAILED rclone 失败。**注意**:调用方此时仍会继续整理本地文件
+                      (既有行为,见 tests/test_qb_main_flow.py 里的说明)
+        UPLOAD_SKIP   缺配置或上传后校验失败,调用方应跳过该种子等下一轮重试
+    """
+    # full path in GoogleDrive
+    google_drive = configs.get("rclone")
+    if not google_drive:
+        logger.error(f"Can not find drive for category {category} (library: {library})")
+        return UPLOAD_SKIP
+    google_drive_save_path = f"{google_drive}:/{save_path}/" + save_name
+    # full path in host
+    if src_dir:
+        host_dir, container_dir = src_dir.split(":")
+        src_path = torrent.content_path.replace(container_dir, host_dir)
+    else:
+        src_path = torrent.content_path
+
+    src_path = src_path.replace("$", r"\$")
+
+    logger.debug(f"{src_path=}")
+    # 如果是单文件
+    if os.path.isfile(src_path):
+        files_from_file = None
+    # 如果是文件夹
+    else:
+        # torrent files list
+        torrent_files = [
+            file.get("name").removeprefix(os.path.basename(src_path)).lstrip("/")
+            for file in torrent.files
+            if file.get("priority") != 0
+        ]
+        logger.debug(torrent.files)
+        logger.debug(torrent_files)
+        if not torrent_files:
+            logger.error(f"Can not find files of {torrent.name}")
+            notifier.add(
+                "failed",
+                torrent.name,
+                "找不到种子里的文件",
+            )
+            return UPLOAD_SKIP
+        # 检查文件夹下的文件列表，确保文件无误才进行传输
+        flag, files = get_file_list(src_path)
+        if not flag:
+            logger.error(f"Checking files list failed: {files}")
+            notifier.add(
+                "failed",
+                torrent.name,
+                f"读取文件列表失败: {files}",
+            )
+            return UPLOAD_SKIP
+        if not set(torrent_files).issubset(set(files)):
+            logger.error(f"{torrent.name} files not ready yet, ignore")
+            notifier.add(
+                "skipped",
+                torrent.name,
+                "文件未就绪,稍后重试",
+            )
+            return UPLOAD_SKIP
+
+        # rclone file include
+        files_from_file = f"/tmp/files_from_{uuid}.txt"
+        with open(files_from_file, "w") as f:
+            f.write("\n".join(torrent_files))
+
+    # rclone copy
+    logger.info(f"{torrent.name} is completed, copying")
+
+    # rslt = subprocess.run(["rclone", "copy", torrent.content_path, f"{google_drive_save_path}"])
+    try:
+        auto_rclone(
+            src_path=src_path,
+            dest_path=google_drive_save_path,
+            files_from=files_from_file,
+        )
+    except Exception as e:
+        logger.error(f"Copying {torrent.name} failed: {e}")
+        notifier.add(
+            "failed",
+            torrent.name,
+            f"rclone 上传失败: {e}",
+        )
+        return UPLOAD_FAILED
+    else:
+        # check the target folder after copying
+        rslt = subprocess.run(
+            ["rclone", "ls", f"{google_drive_save_path}"],
+            encoding="utf-8",
+            capture_output=True,
+            check=False,
+        )
+        # 空文件夹或者无文件夹，说明上传失败了，不再处理该种子，等待下轮处理
+        if rslt.returncode or (not rslt.stdout):
+            logger.error(f"Checking {torrent.name} failed")
+            notifier.add(
+                "failed",
+                torrent.name,
+                "上传后校验失败,等待下轮重试",
+            )
+            return UPLOAD_SKIP
+
+        # delete sample foler
+        if "Sample" in rslt.stdout:
+            logger.info(f"Deleting sample folder in {torrent.name}")
+            rslt = subprocess.run(
+                [
+                    "rclone",
+                    "purge",
+                    f"{google_drive_save_path}/Sample",
+                ],
+                check=False,
+            )
+            if rslt.returncode:
+                logger.error(
+                    f"Deleting sample folder in {google_drive_save_path} failed"
+                )
+                notifier.add(
+                    "failed",
+                    google_drive_save_path,
+                    "删除 Sample 目录失败",
+                )
+            else:
+                logger.info(
+                    f"Deleting sample folder in {google_drive_save_path} succeed"
+                )
+                notifier.add(
+                    "info",
+                    google_drive_save_path,
+                    "删除 Sample 目录成功",
+                )
+
+        # upload successfully, update torrent's info
+        if "no_seed" not in tags:
+            logger.info(
+                f"Copying {torrent.name} to {google_drive_save_path} succeed, tagging it..."
+            )
+            # add tag "up_done"
+            qbt_client.torrents_add_tags(tags="up_done", torrent_hashes=torrent.hash)
+        else:
+            # delete torrent and data if no need to seed
+            logger.info(
+                f"Copying {torrent.name} to {google_drive_save_path} succeed, deleting it..."
+            )
+            qbt_client.torrents_delete(delete_files=True, torrent_hashes=torrent.hash)
+        notifier.add(
+            "done",
+            save_name if save_name else torrent.name,
+            "已入库",
+        )
+    return UPLOAD_DONE
 
 
 def main(src_dir=""):
@@ -1033,32 +1252,15 @@ def main(src_dir=""):
                                         save_name = f"{singer}/{album}"
 
                             # 根据分类/年份来决定 GD/挂载点等
-                            configs = {}
-                            if is_anime:
-                                library = "Anime"
-                            # 优先判断是否为综艺
-                            elif is_variety:
-                                library = "VarietyShows"
-                            elif is_documentary:
-                                library = "Documentary"
-                            else:
-                                library = category
-                            if query_flag:
-                                if tmdb_name:
-                                    year = re.search(
-                                        r"\s\((\d{4})\)\s", tmdb_name
-                                    ).group(1)
-                                for (
-                                    start_year,
-                                    end_year,
-                                ), settings in CATEGORY_SETTINGS_MAPPING[library]:
-                                    if (
-                                        start_year is None or start_year <= int(year)
-                                    ) and (end_year is None or int(year) <= end_year):
-                                        configs = settings
-                                        break
-                            else:
-                                configs = CATEGORY_SETTINGS_MAPPING[library][-1][1]
+                            library, configs, year = select_library_and_configs(
+                                category=category,
+                                is_anime=is_anime,
+                                is_variety=is_variety,
+                                is_documentary=is_documentary,
+                                query_flag=query_flag,
+                                tmdb_name=tmdb_name,
+                                year=year,
+                            )
                             if not configs:
                                 logger.error(
                                     f"Can not find settings for category {category} (library: {library})"
@@ -1066,168 +1268,23 @@ def main(src_dir=""):
                                 continue
                             logger.debug(f"{configs=}")
 
-                            # full path in GoogleDrive
-                            google_drive = configs.get("rclone")
-                            if not google_drive:
-                                logger.error(
-                                    f"Can not find drive for category {category} (library: {library})"
-                                )
-                                continue
-                            google_drive_save_path = (
-                                f"{google_drive}:/{save_path}/" + save_name
+                            # 上传到 Google Drive
+                            upload_status = upload_to_gdrive(
+                                qbt_client=qbt_client,
+                                torrent=torrent,
+                                notifier=notifier,
+                                configs=configs,
+                                category=category,
+                                library=library,
+                                save_path=save_path,
+                                save_name=save_name,
+                                src_dir=src_dir,
+                                uuid=uuid,
+                                tags=tags,
                             )
-                            # full path in host
-                            if src_dir:
-                                host_dir, container_dir = src_dir.split(":")
-                                src_path = torrent.content_path.replace(
-                                    container_dir, host_dir
-                                )
-                            else:
-                                src_path = torrent.content_path
-
-                            src_path = src_path.replace("$", r"\$")
-
-                            logger.debug(f"{src_path=}")
-                            # 如果是单文件
-                            if os.path.isfile(src_path):
-                                files_from_file = None
-                            # 如果是文件夹
-                            else:
-                                # torrent files list
-                                torrent_files = [
-                                    file.get("name")
-                                    .removeprefix(os.path.basename(src_path))
-                                    .lstrip("/")
-                                    for file in torrent.files
-                                    if file.get("priority") != 0
-                                ]
-                                logger.debug(torrent.files)
-                                logger.debug(torrent_files)
-                                if not torrent_files:
-                                    logger.error(
-                                        f"Can not find files of {torrent.name}"
-                                    )
-                                    notifier.add(
-                                        "failed",
-                                        torrent.name,
-                                        "找不到种子里的文件",
-                                    )
-                                    continue
-                                # 检查文件夹下的文件列表，确保文件无误才进行传输
-                                flag, files = get_file_list(src_path)
-                                if not flag:
-                                    logger.error(f"Checking files list failed: {files}")
-                                    notifier.add(
-                                        "failed",
-                                        torrent.name,
-                                        f"读取文件列表失败: {files}",
-                                    )
-                                    continue
-                                if not set(torrent_files).issubset(set(files)):
-                                    logger.error(
-                                        f"{torrent.name} files not ready yet, ignore"
-                                    )
-                                    notifier.add(
-                                        "skipped",
-                                        torrent.name,
-                                        "文件未就绪,稍后重试",
-                                    )
-                                    continue
-
-                                # rclone file include
-                                files_from_file = f"/tmp/files_from_{uuid}.txt"
-                                with open(files_from_file, "w") as f:
-                                    f.write("\n".join(torrent_files))
-
-                            # rclone copy
-                            logger.info(f"{torrent.name} is completed, copying")
-
-                            # rslt = subprocess.run(["rclone", "copy", torrent.content_path, f"{google_drive_save_path}"])
-                            try:
-                                auto_rclone(
-                                    src_path=src_path,
-                                    dest_path=google_drive_save_path,
-                                    files_from=files_from_file,
-                                )
-                            except Exception as e:
-                                logger.error(f"Copying {torrent.name} failed: {e}")
-                                notifier.add(
-                                    "failed",
-                                    torrent.name,
-                                    f"rclone 上传失败: {e}",
-                                )
-                            else:
-                                # check the target folder after copying
-                                rslt = subprocess.run(
-                                    ["rclone", "ls", f"{google_drive_save_path}"],
-                                    encoding="utf-8",
-                                    capture_output=True,
-                                    check=False,
-                                )
-                                # 空文件夹或者无文件夹，说明上传失败了，不再处理该种子，等待下轮处理
-                                if rslt.returncode or (not rslt.stdout):
-                                    logger.error(f"Checking {torrent.name} failed")
-                                    notifier.add(
-                                        "failed",
-                                        torrent.name,
-                                        "上传后校验失败,等待下轮重试",
-                                    )
-                                    continue
-                                else:
-                                    # delete sample foler
-                                    if "Sample" in rslt.stdout:
-                                        logger.info(
-                                            f"Deleting sample folder in {torrent.name}"
-                                        )
-                                        rslt = subprocess.run(
-                                            [
-                                                "rclone",
-                                                "purge",
-                                                f"{google_drive_save_path}/Sample",
-                                            ],
-                                            check=False,
-                                        )
-                                        if rslt.returncode:
-                                            logger.error(
-                                                f"Deleting sample folder in {google_drive_save_path} failed"
-                                            )
-                                            notifier.add(
-                                                "failed",
-                                                google_drive_save_path,
-                                                "删除 Sample 目录失败",
-                                            )
-                                        else:
-                                            logger.info(
-                                                f"Deleting sample folder in {google_drive_save_path} succeed"
-                                            )
-                                            notifier.add(
-                                                "info",
-                                                google_drive_save_path,
-                                                "删除 Sample 目录成功",
-                                            )
-
-                                # upload successfully, update torrent's info
-                                if "no_seed" not in tags:
-                                    logger.info(
-                                        f"Copying {torrent.name} to {google_drive_save_path} succeed, tagging it..."
-                                    )
-                                    # add tag "up_done"
-                                    qbt_client.torrents_add_tags(
-                                        tags="up_done", torrent_hashes=torrent.hash
-                                    )
-                                else:
-                                    # delete torrent and data if no need to seed
-                                    logger.info(
-                                        f"Copying {torrent.name} to {google_drive_save_path} succeed, deleting it..."
-                                    )
-                                    qbt_client.torrents_delete(
-                                        delete_files=True, torrent_hashes=torrent.hash
-                                    )
-                                notifier.add(
-                                    "done",
-                                    save_name if save_name else torrent.name,
-                                    "已入库",
-                                )
+                            if upload_status == UPLOAD_SKIP:
+                                continue
+                            # UPLOAD_FAILED 时也要继续整理本地文件(既有行为)
 
                             handle_flag = True
                             dst_base_path = configs.get("local")

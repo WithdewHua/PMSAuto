@@ -187,6 +187,9 @@ def make_run_main(monkeypatch, tmp_path):
         files: ``get_file_list`` 返回的文件列表(默认 3 个 E0x.mkv)
         records: 预先写入 MEDIA_INFO_CACHE 的记录 ``{key: {...}}``
         now: 假时钟的当前时间(用于测试 60 秒最小限制)
+        src_dir: 传给 ``main(src_dir=...)``,形如 ``/host:/container``
+        get_file_list: 覆盖 ``get_file_list``(可以返回 ``(False, ...)``)
+        isfile: ``os.path.isfile`` 的返回值(True 表示把种子当单文件)
         rclone_always_upload: 覆盖模块里的同名开关
         media_handle_error: 让 ``media_handle`` 抛出的异常
         rclone_error: 让 ``auto_rclone`` 抛出的异常
@@ -199,6 +202,9 @@ def make_run_main(monkeypatch, tmp_path):
         files=None,
         records=None,
         now=1_000_000.0,
+        src_dir="",
+        get_file_list=None,
+        isfile=False,
         rclone_always_upload=False,
         media_handle_error=None,
         rclone_error=None,
@@ -232,8 +238,11 @@ def make_run_main(monkeypatch, tmp_path):
         monkeypatch.setattr(
             app,
             "get_file_list",
-            lambda path: (True, files or ["E01.mkv", "E02.mkv", "E03.mkv"]),
+            get_file_list
+            or (lambda path: (True, files or ["E01.mkv", "E02.mkv", "E03.mkv"])),
         )
+        # 单文件/文件夹的判断:默认当文件夹处理(测试里没有真实挂载点)
+        monkeypatch.setattr(app.os.path, "isfile", lambda path: isfile)
         # 每个测试独立的记录缓存,避免用例间互相污染
         cache = SQLiteCache(tmp_path / "media_info.sqlite3", table_name="media_info")
         if records:
@@ -259,7 +268,7 @@ def make_run_main(monkeypatch, tmp_path):
         # 测试里跑完清理掉,避免每次跑测试都往 /tmp 里堆文件
         litter_before = set(glob.glob("/tmp/files_from_*.txt"))
         try:
-            app.main()
+            app.main(src_dir=src_dir)
         except StopLoop:
             pass
         finally:
