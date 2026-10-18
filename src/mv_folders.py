@@ -26,7 +26,7 @@ def parse():
 
 
 def main(root_folder, media_type="movie", ignore_filter=None):
-    is_movie = True if media_type == "movie" else False
+    is_movie = media_type == "movie"
     prefix = "Released" if is_movie else "Aired"
     scheduler = Scheduler()
     fails = {}
@@ -103,7 +103,7 @@ def main(root_folder, media_type="movie", ignore_filter=None):
                         replace_existing=True,
                         id=f"scan_task_at_{run_date}",
                     )
-                    logger.debug(f"Added scheduler job: next run at {str(run_date)}")
+                    logger.debug(f"Added scheduler job: next run at {run_date!s}")
         except Exception as e:
             logger.error(e)
             logger.error(traceback.format_exc())
@@ -137,7 +137,7 @@ def scan_folder():
                         id=f"scan_task_at_{run_date}",
                     )
                     logger.debug(
-                        f"Added scheduler job: next run at {str(run_date)}, folder: {str(__dir.absolute())}"
+                        f"Added scheduler job: next run at {run_date!s}, folder: {__dir.absolute()!s}"
                     )
 
     while True:
@@ -196,7 +196,7 @@ def mv_lib(
                     scan_folders.append(f"{dst_mount_prefix}{new_folder}")
                     auto_rclone(
                         src_path=f"{src_mount}:{str(root_path).removeprefix(src_mount_prefix)}/",
-                        dest_path=f"{dst_mount}:{str(new_folder)}",
+                        dest_path=f"{dst_mount}:{new_folder!s}",
                         action="move",
                     )
                 except Exception as e:
@@ -243,7 +243,7 @@ def mv_lib(
                         replace_existing=True,
                         id=f"scan_task_at_{run_date}",
                     )
-                    logger.debug(f"Added scheduler job: next run at {str(run_date)}")
+                    logger.debug(f"Added scheduler job: next run at {run_date!s}")
 
         except Exception as e:
             logger.error(e)

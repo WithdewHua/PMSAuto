@@ -11,6 +11,7 @@ from time import sleep
 
 import anitopy
 from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
+
 from src.fs_operation import (
     remove_hidden_files,
     remove_small_files,
@@ -172,7 +173,7 @@ def get_media_info_from_filename(
         web_source = re.search(
             r"[\.\s](Disney\+|DSNP|NF|Fri(day)?|AMZN|MyTVS(uper)?|TVB|Bili(bili)?|Baha|GagaOOLala|Hami|Netflix|Viu|Viki|TVING|KKTV|G-Global|HBO|Hulu|Paramount+|iTunes|CatchPlay|IQ)[\.\s]",
             filename_pre,
-            re.I,
+            re.IGNORECASE,
         ).group(1)
     except Exception:
         web_source = ""
@@ -264,15 +265,14 @@ def query_tmdb_id(name, media_type):
     tmdb_id_match = re.search(r"tmdb-(\d+)", name)
     if tmdb_id_match:
         return tmdb_id_match.group(1)
-    is_movie = True if media_type == "movie" else False
+    is_movie = media_type == "movie"
     # init TMDB
     tmdb_id = None
     with TMDB(movie=is_movie) as tmdb:
         if media_type != "anima":
             match = re.search(r"^((.+?)[\s\.](\d{4})[\.\s])(?!\d{4}[\s\.])", name)
             if not match:
-                logger.error(f"Failed to get correct formatted name: {name}")
-                raise
+                raise ValueError(f"Failed to get correct formatted name: {name}")
             name = " ".join(match.group(2).strip(".").split("."))
             year = int(match.group(3))
         else:
@@ -345,7 +345,7 @@ def handle_remote_strm_files(new_file_path, new_filename, strm_base_path, dryrun
 
         while True:
             logger.info(
-                f"正在远程创建 strm 文件到 {STRM_RSYNC_DEST_SERVER}: {str(strm_dst_file_path)}"
+                f"正在远程创建 strm 文件到 {STRM_RSYNC_DEST_SERVER}: {strm_dst_file_path!s}"
             )
 
             if create_remote_strm_file(file_path, strm_dst_file_path):
@@ -386,7 +386,7 @@ def handle_remote_strm_files(new_file_path, new_filename, strm_base_path, dryrun
 
         while True:
             logger.info(
-                f"正在远程复制字幕文件到 {STRM_RSYNC_DEST_SERVER}: {str(subtitle_dst_file_path)}"
+                f"正在远程复制字幕文件到 {STRM_RSYNC_DEST_SERVER}: {subtitle_dst_file_path!s}"
             )
 
             if copy_file_to_remote(Path(new_file_path), subtitle_dst_file_path):
@@ -551,7 +551,7 @@ def handle_tvshow(
                         new_filename = (
                             tmdb_name
                             + " - "
-                            + f"S{_season}E{str(int(episode) - int(offset)).zfill(int(len(episode))).zfill(int(episode_bit))}"
+                            + f"S{_season}E{str(int(episode) - int(offset)).zfill(len(episode)).zfill(int(episode_bit))}"
                         )
 
                         if version:
@@ -585,7 +585,7 @@ def handle_tvshow(
                             new_filename, extra_len=15 if CREATE_STRM_FILE else 0
                         ):
                             new_filename = (
-                                f"S{_season}E{str(int(episode) - int(offset)).zfill(int(len(episode))).zfill(int(episode_bit))}"
+                                f"S{_season}E{str(int(episode) - int(offset)).zfill(len(episode)).zfill(int(episode_bit))}"
                                 + " - "
                                 + file
                             )
@@ -955,7 +955,7 @@ def handle_strm_assistant_mediainfo(
 def handle_local_media(
     root="/Media/Inbox",
     dst_root="/Media",
-    folders=["TVShows", "Movies", "Anime", "NSFW", "NC17-Movies", "Concerts"],
+    folders=None,
     ignore_filter=None,
     query=False,
     dryrun=False,
@@ -973,17 +973,20 @@ def handle_local_media(
     Returns:
     """
 
+    if folders is None:
+        folders = ["TVShows", "Movies", "Anime", "NSFW", "NC17-Movies", "Concerts"]
+
     for folder in folders:
         dst_base_path = folder
         media_type = "movie"
-        if re.search(r"tv", folder, flags=re.I):
+        if re.search(r"tv", folder, flags=re.IGNORECASE):
             media_type = "tv"
-        if re.search(r"(anime)", folder, flags=re.I):
+        if re.search(r"(anime)", folder, flags=re.IGNORECASE):
             dst_base_path = "TVShows"
             media_type = "anime"
-        if re.search(r"(movie|concert)", folder, flags=re.I):
+        if re.search(r"(movie|concert)", folder, flags=re.IGNORECASE):
             pass
-        if re.search(r"nsfw", folder, flags=re.I):
+        if re.search(r"nsfw", folder, flags=re.IGNORECASE):
             dst_base_path = "Inbox/NSFW"
             media_type = "av"
 
@@ -1096,7 +1099,7 @@ def media_handle(
         except Exception as e:
             logger.error(f"Process {root} failed dut to {e}")
             logger.error(traceback.format_exc())
-            raise e
+            raise
     elif media_type in ["tv", "anime"]:
         # handle media folder
         try:
@@ -1121,7 +1124,7 @@ def media_handle(
         except Exception as e:
             logger.error(f"Process {root} failed dut to {e}")
             logger.error(traceback.format_exc())
-            raise e
+            raise
     elif media_type == "av":
         for dir, _, _ in os.walk(root):
             remove_small_files(dir, dryrun=dryrun)
@@ -1132,7 +1135,6 @@ def media_handle(
                 f"Added scan folder: {os.path.join(dst_path, os.path.basename(root))}"
             )
     else:
-        pass
         logger.warning("Unkown media type, skip……")
 
     if (PLEX_AUTO_SCAN or EMBY_AUTO_SCAN) and scan_folders:
@@ -1153,7 +1155,7 @@ def media_handle(
             replace_existing=True,
             id=f"scan_task_at_{run_date}",
         )
-        logger.debug(f"Added scheduler job: next run at {str(run_date)}")
+        logger.debug(f"Added scheduler job: next run at {run_date!s}")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,3 @@
-#!/usr/local/bin/env python
 """
 全局 HTTP Session 连接池管理器
 
@@ -10,8 +9,9 @@ import atexit
 
 import requests
 from requests.adapters import HTTPAdapter
-from src.log import logger
 from urllib3.util.retry import Retry
+
+from src.log import logger
 
 
 class GlobalHTTPSessionManager:

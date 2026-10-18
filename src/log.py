@@ -1,6 +1,3 @@
-#!/usr/bin/env python3
-#
-
 import logging
 
 from src.settings import LOG_LEVEL

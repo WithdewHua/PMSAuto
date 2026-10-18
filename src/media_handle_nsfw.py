@@ -34,6 +34,7 @@ def get_nfo_files():
         ],
         capture_output=True,
         text=True,
+        check=False,
     )
     if result.returncode != 0:
         logger.error(f"获取 NFO 文件列表失败: {result.stderr.strip()}")
@@ -103,11 +104,10 @@ if plex_scan or emby_scan:
         send_scan_request(scan_folder, plex=plex_scan, emby=emby_scan)
         num += 1
         logger.info(f"已提交扫库请求: {num}/{len(set(scan_folders))}")
-        if num % 10 == 0:
+        if num % 10 == 0 and plex_scan:
             # refresh metadata
-            if plex_scan:
-                sleep(120)
-                _plex.refresh_recently_added("/Media/NSFW", max=50)
+            sleep(120)
+            _plex.refresh_recently_added("/Media/NSFW", max=50)
     if plex_scan:
         sleep(max(120, num * 6))
         _plex.refresh_recently_added("/Media/NSFW", max=num)

@@ -53,16 +53,13 @@ uv run pytest tests/test_tmdb.py -k seasons  # 只跑部分用例
    只跑绿不算数。
 7. 提交前跑 `pre-commit run --files <改动文件>`。
 
-## 其他重要约定
+## 部署说明
 
-- **`media_info_match_key` 是持久化主键**：它由 `src/qb_rclone_auto_upload.py` 里的
-  `name` 解析结果拼成，缓存里存着 `tags` / `tmdb_id` / `tmdb_name`。任何影响 `name`
-  解析结果的改动都会让历史记录失配（失配后会重新查 TMDB，而 TMDB 搜不到的标题会
-  直接 `Renaming failed`）。需要清理标题空格之类的问题时，请在 `src/tmdb.py` 的
-  查询入口处理，不要动 `name` 的解析结果。
+生产环境通过 `bash sync.sh` 同步到服务器，由 supervisor 常驻运行。
+
 - **`/Media`、`/Media2` 是 rclone 远程挂载目录**：不要对其执行 `find`、`du -sh`、
   递归扫描等重操作（会给挂载和远端 API 造成压力）。需要查看文件时用已知的具体路径
   `ls`，或用 `rclone ls/lsjson` 走远端 API。
-- **生产环境重启前必须确认没有进行中的任务**：见 `sync.sh` 的部署流程，
-  重启前要确认没有正在进行的 `rclone copy` 和 `media_handle`，否则种子可能卡在
-  `up_done` 而不入库。
+- **重启服务前必须确认没有进行中的任务**：要确认没有正在进行的 `rclone copy` 和
+  `media_handle`，否则种子可能卡在 `up_done` 而不入库。
+- `tests/` 与 `AGENTS.md` 只在本地使用，`sync.sh` 已排除，不会同步到生产环境。

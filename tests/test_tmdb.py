@@ -13,6 +13,7 @@
 import datetime
 
 import pytest
+
 from tmdb_fakes import (
     UNSET,
     age_cache_entry,
@@ -692,29 +693,29 @@ class TestMissingDateWindow:
 
         # 阈值内不清理
         clock.now += tmdb.missing_date_clear_after_seconds - 1
-        with pytest.raises(Exception):
+        with pytest.raises(Exception, match="Not found first_air_date"):
             tmdb.get_info_from_tmdb_by_id("60622")
         assert api.core.cache_clear_calls == 0
 
         # 超过阈值后清理一次
         clock.now += 2
-        with pytest.raises(Exception):
+        with pytest.raises(Exception, match="Not found first_air_date"):
             tmdb.get_info_from_tmdb_by_id("60622")
         assert api.core.cache_clear_calls == 1
 
         # 只清理一次,不会反复清理
         clock.now += 10 * tmdb.missing_date_clear_after_seconds
-        with pytest.raises(Exception):
+        with pytest.raises(Exception, match="Not found first_air_date"):
             tmdb.get_info_from_tmdb_by_id("60622")
         assert api.core.cache_clear_calls == 1
 
     def test_window_reset_after_recovery(self, api, tmdb, clock):
         api.tv_details["60622"] = tv_details(first_air_date="")
 
-        with pytest.raises(Exception):
+        with pytest.raises(Exception, match="Not found first_air_date"):
             tmdb.get_info_from_tmdb_by_id("60622")
         clock.now += tmdb.missing_date_clear_after_seconds + 1
-        with pytest.raises(Exception):
+        with pytest.raises(Exception, match="Not found first_air_date"):
             tmdb.get_info_from_tmdb_by_id("60622")
         assert tmdb._missing_date_cache_cleared is True
 

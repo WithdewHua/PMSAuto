@@ -1,17 +1,17 @@
-#!/usr/local/bin/env python
-
 import datetime
 import threading
 import time
 from pathlib import Path
+from typing import ClassVar
+
+from tmdbv3api import TV, Movie, Search, TMDb
+from tmdbv3api.exceptions import TMDbException
 
 from src.http_session import get_http_session
 from src.log import logger
 from src.settings import DATA_DIR, LOG_LEVEL, TMDB_API_KEY
 from src.sqlite_cache import SQLiteCache
 from src.utils import is_filename_length_gt_255, to_int
-from tmdbv3api import TV, Movie, Search, TMDb
-from tmdbv3api.exceptions import TMDbException
 
 DATA_PATH = Path(DATA_DIR)
 
@@ -31,8 +31,8 @@ class TMDB:
     # 季信息的缓存时间(秒)。剧集播出中集数会持续增加,数据滞后时不能一直用旧值
     season_info_cache_seconds = 6 * 60 * 60
 
-    _instances = {}
-    _instance_lock = threading.Lock()
+    _instances: ClassVar[dict] = {}
+    _instance_lock: ClassVar[threading.Lock] = threading.Lock()
 
     def __new__(cls, movie: bool = False, **kwargs):
         """

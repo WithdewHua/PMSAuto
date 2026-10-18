@@ -21,17 +21,13 @@ from .plex_scanner import (
 )
 
 __all__ = [
-    # 主要功能
     "auto_strm",
-    "generate_strm_cache",
-    "print_not_handled_summary",
-    # 文件收集
-    "get_remote_folder_video_files",
-    "collect_files_from_remote_folder",
-    # 文件处理
-    "process_single_file",
-    # Plex 扫描
-    "get_plex_file_list_from_server",
-    "plex_scan_diff_and_update",
     "batch_plex_scan_diff_and_update",
+    "collect_files_from_remote_folder",
+    "generate_strm_cache",
+    "get_plex_file_list_from_server",
+    "get_remote_folder_video_files",
+    "plex_scan_diff_and_update",
+    "print_not_handled_summary",
+    "process_single_file",
 ]

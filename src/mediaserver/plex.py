@@ -1,13 +1,12 @@
-#!/user/bin/env python3
-
 import random
 import re
 import traceback
+from collections.abc import Sequence
 from time import sleep
-from typing import Optional, Sequence, Union
 
 from plexapi.myplex import Section
 from plexapi.server import PlexServer
+
 from src.log import logger
 from src.settings import PLEX_API_TOKEN, PLEX_BASE_URL
 
@@ -29,7 +28,7 @@ class Plex:
             else:
                 break
 
-    def get_section_by_location(self, location: str) -> Optional[Section]:
+    def get_section_by_location(self, location: str) -> Section | None:
         for section in self.plex_server.library.sections():
             for loc in section.locations:
                 if re.search(rf"{loc}", location):
@@ -45,11 +44,9 @@ class Plex:
         media = self._get_lastest_added_item(section)
         # 根据最近添加的项目的名字来大致确认是否扫描成功
         titles = [title for title in [media.title, media.originalTitle] if title]
-        if re.search(r"|".join(titles), path):
-            return True
-        return False
+        return bool(re.search(r"|".join(titles), path))
 
-    def scan(self, path: Union[str, Sequence], interval=0, random_interval=False):
+    def scan(self, path: str | Sequence, interval=0, random_interval=False):
         """发送扫描请求"""
         if isinstance(path, str):
             path = [path]

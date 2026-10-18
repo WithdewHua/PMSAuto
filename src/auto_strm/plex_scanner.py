@@ -9,7 +9,6 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Optional, Set, Tuple
 
 # 添加项目根目录到 Python 路径
 sys.path.append(str(Path(__file__).resolve().parent.parent))
@@ -25,10 +24,10 @@ class PlexDatabaseManager:
     """Plex 数据库管理器，负责数据库的下载、缓存和查询"""
 
     def __init__(self):
-        self._cached_db_path: Optional[str] = None
-        self._cached_server_host: Optional[str] = None
-        self._cached_remote_path: Optional[str] = None
-        self._cache_timestamp: Optional[float] = None
+        self._cached_db_path: str | None = None
+        self._cached_server_host: str | None = None
+        self._cached_remote_path: str | None = None
+        self._cache_timestamp: float | None = None
         self._cache_timeout = 3600  # 缓存1小时后过期
 
     def _is_cache_valid(self, plex_server_host: str, plex_db_path: str) -> bool:
@@ -42,13 +41,10 @@ class PlexDatabaseManager:
         ):
             return False
 
-        if (
+        return not (
             self._cache_timestamp is None
             or time.time() - self._cache_timestamp > self._cache_timeout
-        ):
-            return False
-
-        return True
+        )
 
     def _cleanup_old_cache(self):
         """清理旧的缓存文件"""
@@ -64,9 +60,7 @@ class PlexDatabaseManager:
         self._cached_remote_path = None
         self._cache_timestamp = None
 
-    def get_database_path(
-        self, plex_server_host: str, plex_db_path: str
-    ) -> Optional[str]:
+    def get_database_path(self, plex_server_host: str, plex_db_path: str) -> str | None:
         """获取数据库路径，如果缓存有效则返回缓存，否则重新下载"""
 
         # 检查缓存是否有效
@@ -83,7 +77,7 @@ class PlexDatabaseManager:
                 logger.info(f"连接到 Plex 服务器: {plex_server_host}")
 
                 # 检查 Plex 数据库文件是否存在
-                success, stdout, stderr = ssh.execute_command(
+                success, _stdout, _stderr = ssh.execute_command(
                     f"test -f '{plex_db_path}'"
                 )
                 if not success:
@@ -97,9 +91,8 @@ class PlexDatabaseManager:
                     return None
 
                 # 创建临时文件，但不立即删除
-                temp_db = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
-                temp_db_path = temp_db.name
-                temp_db.close()
+                with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as temp_db:
+                    temp_db_path = temp_db.name
 
                 logger.info(f"开始下载 Plex 数据库: {plex_db_path}")
                 sftp.get(plex_db_path, temp_db_path)
@@ -130,7 +123,7 @@ def get_plex_file_list_from_server(
     plex_server_host: str,
     media_folder: str,
     plex_db_path: str = "/var/lib/plexmediaserver/Library/Application Support/Plex Media Server/Plug-in Support/Databases/com.plexapp.plugins.library.db",
-) -> Tuple[bool, Set[str]]:
+) -> tuple[bool, set[str]]:
     """
     通过 SSH 从 Plex 服务器获取数据库并本地查询获取指定库的文件路径集合
 
@@ -239,10 +232,10 @@ def get_plex_diff_files(
     remote_folder: str,
     plex_server_host: str,
     plex_db_path: str,
-    remote_files: Set[str] = None,
+    remote_files: set[str] | None = None,
     read_from_file: bool = False,
     continue_if_file_not_exist: bool = False,
-) -> Set[str]:
+) -> set[str]:
     """
     获取 Plex 与远程文件夹的对称差集
 
@@ -303,7 +296,7 @@ def plex_scan_diff_and_update(
     remote_folder: str,
     plex_server_host: str,
     plex_db_path: str,
-    remote_files: Set[str] = None,
+    remote_files: set[str] | None = None,
     read_from_file: bool = False,
     continue_if_file_not_exist: bool = False,
 ):
@@ -345,7 +338,7 @@ def batch_plex_scan_diff_and_update(
     remote_folders: list[str],
     plex_server_host: str,
     plex_db_path: str,
-    folder_collections: dict = None,
+    folder_collections: dict | None = None,
     read_from_file: bool = False,
     continue_if_file_not_exist: bool = False,
 ):
@@ -392,9 +385,7 @@ def batch_plex_scan_diff_and_update(
                 f"所有文件夹共发现 {len(all_diff_files)} 个差异文件，将触发 Plex 扫描"
             )
             # 从文件路径中提取父目录进行扫描
-            scan_folders = set(
-                str(Path(file_path).parent) for file_path in all_diff_files
-            )
+            scan_folders = {str(Path(file_path).parent) for file_path in all_diff_files}
             for folder in scan_folders:
                 send_scan_request(scan_folders=folder, plex=True, emby=False)
             logger.info(

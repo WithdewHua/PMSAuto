@@ -10,6 +10,7 @@ from logging.handlers import RotatingFileHandler
 
 import filelock
 import psutil
+
 from src.settings import RC_ADDR
 
 # ------------配置项开始------------------
@@ -150,13 +151,11 @@ def force_kill_rclone_subproc_by_parent_pid(sh_pid):
     if psutil.pid_exists(sh_pid):
         sh_proc = psutil.Process(sh_pid)
         logger.info(
-            "Get The Process information - pid: %s, name: %s" % (sh_pid, sh_proc.name())
+            f"Get The Process information - pid: {sh_pid}, name: {sh_proc.name()}"
         )
         for child_proc in sh_proc.children():
             if child_proc.name().find("rclone") > -1:
-                logger.info(
-                    "Force Killed rclone process which pid: %s" % child_proc.pid
-                )
+                logger.info(f"Force Killed rclone process which pid: {child_proc.pid}")
                 child_proc.kill()
 
 
@@ -177,7 +176,8 @@ def auto_rclone(src_path, dest_path, files_from=None, action="copy"):
         # 加载instance配置
         if os.path.exists(instance_config_path):
             logger.info(f"Instance config {instance_config_path} exist, Load it...")
-            config_raw = open(instance_config_path).read()
+            with open(instance_config_path) as f:
+                config_raw = f.read()
             instance_config = json.loads(config_raw)
 
         # 仅保留当前帐号目录中尚未过期的SA冷却记录。
@@ -237,8 +237,7 @@ def auto_rclone(src_path, dest_path, files_from=None, action="copy"):
             last_sa = current_sa
             write_config(instance_config, "last_sa", current_sa)
             logger.info(
-                "Get SA information, file: %s , email: %s"
-                % (current_sa, get_email_from_sa(current_sa))
+                f"Get SA information, file: {current_sa} , email: {get_email_from_sa(current_sa)}"
             )
 
             # 切换Rclone运行命令
@@ -248,7 +247,7 @@ def auto_rclone(src_path, dest_path, files_from=None, action="copy"):
             else:
                 # 默认情况视为`runtime`，附加'--drive-service-account-file'参数
                 cmd_rclone_current_sa = (
-                    cmd_rclone + " --drive-service-account-file %s" % (current_sa,)
+                    cmd_rclone + f" --drive-service-account-file {current_sa}"
                 )
 
             # 起一个subprocess调rclone
@@ -256,8 +255,7 @@ def auto_rclone(src_path, dest_path, files_from=None, action="copy"):
 
             # 等待，以便rclone完全起起来
             logger.info(
-                "Wait %s seconds to full call rclone command: %s"
-                % (check_after_start, cmd_rclone_current_sa)
+                f"Wait {check_after_start} seconds to full call rclone command: {cmd_rclone_current_sa}"
             )
             time.sleep(check_after_start)
 
@@ -281,7 +279,7 @@ def auto_rclone(src_path, dest_path, files_from=None, action="copy"):
                     )
                 except subprocess.CalledProcessError:
                     cnt_error = cnt_error + 1
-                    err_msg = "check core/stats failed for %s times," % cnt_error
+                    err_msg = f"check core/stats failed for {cnt_error} times,"
                     if cnt_error >= 3:
                         if current_sa in sa_blacklist:
                             del sa_blacklist[current_sa]
@@ -291,13 +289,13 @@ def auto_rclone(src_path, dest_path, files_from=None, action="copy"):
                                 current_sa,
                             )
                         logger.error(
-                            err_msg + " Force kill exist rclone process %s." % proc.pid
+                            err_msg + f" Force kill exist rclone process {proc.pid}."
                         )
                         proc.kill()
                         return False
 
                     logger.warning(
-                        err_msg + " Wait %s seconds to recheck." % check_interval
+                        err_msg + f" Wait {check_interval} seconds to recheck."
                     )
                     time.sleep(check_interval)
                     continue  # 重新检查
@@ -310,13 +308,10 @@ def auto_rclone(src_path, dest_path, files_from=None, action="copy"):
 
                 # 输出当前情况
                 logger.info(
-                    "Transfer Status - Upload: %s GiB, Avg upspeed: %s MiB/s, Transfered: %s, ETA: %s."
-                    % (
-                        response_json.get("bytes", 0) / pow(1024, 3),
-                        response_json.get("speed", 0) / pow(1024, 2),
-                        response_json.get("transfers", 0),
-                        response_json.get("eta", -1),
-                    )
+                    f"Transfer Status - Upload: {response_json.get('bytes', 0) / pow(1024, 3)} GiB, "
+                    f"Avg upspeed: {response_json.get('speed', 0) / pow(1024, 2)} MiB/s, "
+                    f"Transfered: {response_json.get('transfers', 0)}, "
+                    f"ETA: {response_json.get('eta', -1)}."
                 )
 
                 # 如果 eta 为 0, 且 transfers 不为 0, 则不再检查 switch 条件
@@ -335,8 +330,7 @@ def auto_rclone(src_path, dest_path, files_from=None, action="copy"):
                 cnt_check += 1
                 if cnt_check <= switch_check_warmup:
                     logger.debug(
-                        "Warm-up check %s/%s, skip switch conditions."
-                        % (cnt_check, switch_check_warmup)
+                        f"Warm-up check {cnt_check}/{switch_check_warmup}, skip switch conditions."
                     )
                     cnt_transfer_last = cnt_transfer
                     time.sleep(check_interval)
@@ -347,10 +341,11 @@ def auto_rclone(src_path, dest_path, files_from=None, action="copy"):
                 switch_reason = "Switch Reason: "
 
                 # 检查当前总上传是否超过 750 GB
-                if switch_sa_rules.get("up_than_750", False):
-                    if cnt_transfer > 750 * pow(1000, 3):  # 这里是 750GB 而不是 750GiB
-                        should_switch += 1
-                        switch_reason += "Rule `up_than_750` hit, "
+                if switch_sa_rules.get("up_than_750", False) and (
+                    cnt_transfer > 750 * pow(1000, 3)  # 这里是 750GB 而不是 750GiB
+                ):
+                    should_switch += 1
+                    switch_reason += "Rule `up_than_750` hit, "
 
                 # 检查监测期间rclone传输的量
                 if switch_sa_rules.get(
@@ -360,7 +355,7 @@ def auto_rclone(src_path, dest_path, files_from=None, action="copy"):
                         cnt_403_retry += 1
                         if cnt_403_retry % 10 == 0:
                             logger.warning(
-                                "Rclone seems not transfer in %s checks" % cnt_403_retry
+                                f"Rclone seems not transfer in {cnt_403_retry} checks"
                             )
                         if cnt_403_retry >= 100:  # 超过100次检查均未增加
                             should_switch += 1
@@ -377,8 +372,7 @@ def auto_rclone(src_path, dest_path, files_from=None, action="copy"):
                         cnt_low_speed += 1
                         if cnt_low_speed % 10 == 0:
                             logger.warning(
-                                "Rclone is slower than 1 MB/s for %s checks"
-                                % cnt_low_speed
+                                f"Rclone is slower than 1 MB/s for {cnt_low_speed} checks"
                             )
                         if cnt_low_speed >= 10:
                             should_switch += 1
@@ -414,14 +408,12 @@ def auto_rclone(src_path, dest_path, files_from=None, action="copy"):
                 # 大于设置的更换级别
                 if should_switch >= switch_sa_level:
                     logger.info(
-                        "Transfer Limit may hit (%s), Try to Switch.........."
-                        % switch_reason
+                        f"Transfer Limit may hit ({switch_reason}), Try to Switch.........."
                     )
                     sa_blacklist[current_sa] = time.time() + sa_cooldown_seconds
                     write_config(instance_config, "sa_blacklist", sa_blacklist)
                     logger.info(
-                        "Put SA %s into cooldown for %s hours."
-                        % (current_sa, sa_cooldown_seconds / 60 / 60)
+                        f"Put SA {current_sa} into cooldown for {sa_cooldown_seconds / 60 / 60} hours."
                     )
                     force_kill_rclone_subproc_by_parent_pid(
                         proc.pid

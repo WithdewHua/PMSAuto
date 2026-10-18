@@ -41,3 +41,19 @@ dev = [
 pythonpath = ["."]
 testpaths = ["tests"]
 addopts = "-ra"
+
+[tool.ruff.lint]
+# 显式启用 E402:conftest.py 必须在导入 src.tmdb 之前把 DATA_DIR 指向临时目录,
+# 这是有意的 import-after-code,已在代码里用 noqa 标注。
+extend-select = ["E402"]
+ignore = [
+    # 本项目是长驻服务,解析/网络/SSH 等环节需要兜住所有异常以免主循环挂掉,
+    # 广泛捕获 Exception 是有意为之。
+    "BLE001",
+    # 内部错误统一用 raise Exception(...),暂不引入自定义异常体系。
+    "TRY002",
+]
+
+[tool.ruff.lint.isort]
+# tmdb_fakes 是 tests/ 下的本地模块,归到第一方,避免与 src.* 被分到不同 import 块
+known-first-party = ["src", "tmdb_fakes"]

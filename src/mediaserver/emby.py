@@ -1,13 +1,12 @@
-#! /usr/bin/env python3
-
 import json
 import random
 import re
+from collections.abc import Sequence
 from pathlib import Path
 from time import sleep
-from typing import Dict, List, Optional, Sequence, Union
 
 import requests
+
 from src.http_session import get_http_session
 from src.log import logger
 from src.settings import (
@@ -31,7 +30,7 @@ class Emby:
         self.session = get_http_session()
 
     @property
-    def libraries(self) -> List[Dict[str, str]]:
+    def libraries(self) -> list[dict[str, str]]:
         res = self.session.get(
             f"{self.base_url}/Library/SelectableMediaFolders?api_key={self.token}"
         )
@@ -48,7 +47,7 @@ class Emby:
                 _libraries.append({"library": name, "path": path, "id": _id})
         return _libraries
 
-    def get_library_by_location(self, path: str) -> Optional[str]:
+    def get_library_by_location(self, path: str) -> str | None:
         """通过路径获取库"""
         for lib in self.libraries:
             if path.startswith(lib.get("path")):
@@ -133,7 +132,7 @@ class Emby:
 
     def delete_item(
         self,
-        item_id: Union[str, int, list],
+        item_id: str | int | list,
         parent_id: bool = False,
         item_types: str = "Folder,Season",
         max_retry=None,
@@ -244,9 +243,7 @@ class Emby:
             )
             create_strm_file(Path(file_path), strm_file_path=strm_path)
 
-    def scan(
-        self, path: Union[str, Sequence], interval=0, random_interval=False
-    ) -> None:
+    def scan(self, path: str | Sequence, interval=0, random_interval=False) -> None:
         """发送扫描请求"""
         if isinstance(path, str):
             path = [path]

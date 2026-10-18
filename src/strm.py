@@ -1,6 +1,5 @@
 import shutil
 from pathlib import Path
-from typing import Optional
 from urllib.parse import quote
 
 from src.log import logger
@@ -10,7 +9,7 @@ from src.settings import GID, STRM_FILE_PATH, STRM_MEDIA_SOURCE, UID
 def create_strm_file(
     file_path: Path,
     strm_path: Path = Path(STRM_FILE_PATH),
-    strm_file_path: Optional[Path] = None,
+    strm_file_path: Path | None = None,
     media_source: str = STRM_MEDIA_SOURCE,
 ):
     """

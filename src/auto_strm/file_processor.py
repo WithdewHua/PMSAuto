@@ -7,7 +7,6 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Optional, Union
 
 # 添加项目根目录到 Python 路径
 sys.path.append(str(Path(__file__).resolve().parent.parent))
@@ -19,14 +18,14 @@ from src.tmdb import TMDB, is_filename_length_gt_255
 
 
 def process_single_file(
-    file: Union[Path, str],
-    strm_base_path: Union[str, Path],
+    file: Path | str,
+    strm_base_path: str | Path,
     replace_prefix: bool,
     prefix: str,
     category_index: int,
     video_suffix: set,
     subtitle_suffix: set,
-    remote_folder: Optional[str] = None,
+    remote_folder: str | None = None,
 ):
     """
     处理单个媒体文件创建 strm
@@ -51,7 +50,7 @@ def process_single_file(
 
     try:
         category = file.parts[category_index]
-        is_movie = True if category in ["Movies", "Concerts", "NC17-Movies"] else False
+        is_movie = category in ["Movies", "Concerts", "NC17-Movies"]
 
         # 对于 nsfw，直接同路径映射
         if category in ["NSFW", "Hentai"]:
@@ -122,7 +121,7 @@ def _process_regular_file(
     prefix: str,
     is_movie: bool,
     subtitle_suffix: set,
-    remote_folder: Optional[str] = None,
+    remote_folder: str | None = None,
 ):
     """处理常规类型文件"""
     year = re.search(
@@ -257,6 +256,7 @@ def _copy_metadata_files(
             ["rclone", "copyto", str(_file), str(target_file)],
             encoding="utf-8",
             capture_output=True,
+            check=False,
         )
         if not rslt.returncode:
             set_ownership(target_file, UID, GID, start_prefix=str(strm_base_path))
@@ -265,7 +265,7 @@ def _copy_metadata_files(
 
 
 def copy_file(
-    src: Path, dest: Path, strm_base_path: Path, remote_folder: Optional[str] = None
+    src: Path, dest: Path, strm_base_path: Path, remote_folder: str | None = None
 ):
     """复制文件"""
     if dest.exists():
@@ -275,7 +275,8 @@ def copy_file(
     if remote_folder:
         remote_folder = remote_folder.split(":")
         if len(remote_folder) != 3:
-            src = src
+            # remote_folder 形如 `remote:path:mount_point`,格式不对时保持本地路径不变
+            logger.warning(f"remote_folder 格式不正确，按本地路径处理：{remote_folder}")
         else:
             rclone, _, mount_point = remote_folder[:]
             src = f"{rclone}:{str(src).removeprefix(mount_point)}"
@@ -285,6 +286,7 @@ def copy_file(
         ["rclone", "copyto", str(src), str(dest)],
         encoding="utf-8",
         capture_output=True,
+        check=False,
     )
     if not rslt.returncode:
         set_ownership(dest, UID, GID, start_prefix=str(strm_base_path))

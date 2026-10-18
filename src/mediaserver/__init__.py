@@ -1,6 +1,5 @@
 import traceback
 from time import sleep
-from typing import Union
 
 from src.log import logger
 
@@ -9,7 +8,7 @@ from .plex import Plex
 
 
 def send_scan_request(
-    scan_folders: Union[str, list, tuple],
+    scan_folders: str | list | tuple,
     plex=True,
     emby=True,
     interval=0,

@@ -3,6 +3,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 import paramiko
+
 from src.log import logger
 from src.settings import (
     GID,
@@ -82,7 +83,7 @@ class SSHClient:
             return False, "", "SSH 连接未建立"
 
         try:
-            stdin, stdout, stderr = self.client.exec_command(command, timeout=30)
+            _stdin, stdout, stderr = self.client.exec_command(command, timeout=30)
 
             # 读取输出
             stdout_data = stdout.read().decode("utf-8")
@@ -217,7 +218,7 @@ class SSHClient:
             bool: 设置是否成功
         """
         command = f'chown -R {user}:{group} "{path}"'
-        success, stdout, stderr = self.execute_command(command)
+        success, _stdout, stderr = self.execute_command(command)
 
         if success:
             logger.debug(f"远程文件权限设置成功: {path}")
@@ -242,7 +243,7 @@ class SSHClient:
 
         try:
             # 使用 test 命令检查路径是否存在
-            success, stdout, stderr = self.execute_command(f'test -e "{path}"')
+            success, _stdout, _stderr = self.execute_command(f'test -e "{path}"')
 
             if success:
                 logger.debug(f"远程路径存在: {path}")
@@ -271,7 +272,7 @@ class SSHClient:
         """
         try:
             # 检查源文件是否存在
-            success, stdout, stderr = self.execute_command(f'test -e "{source_path}"')
+            success, _stdout, stderr = self.execute_command(f'test -e "{source_path}"')
             if not success:
                 logger.error(f"源文件/目录不存在: {source_path}")
                 return False
@@ -285,7 +286,7 @@ class SSHClient:
 
             # 执行移动命令
             command = f'mv "{source_path}" "{destination_path}"'
-            success, stdout, stderr = self.execute_command(command)
+            success, _stdout, stderr = self.execute_command(command)
 
             if success:
                 logger.info(f"远程文件移动成功: {source_path} -> {destination_path}")
@@ -311,7 +312,7 @@ class SSHClient:
         self,
         directory: str,
         recursive: bool = False,
-        file_extensions: list = None,
+        file_extensions: list | None = None,
         include_directories: bool = True,
         include_hidden: bool = False,
     ) -> list:
@@ -529,7 +530,7 @@ class RemoteStrmManager:
                 remote_file_path = str(strm_file_path)
 
                 # 检查文件是否存在
-                success, stdout, stderr = ssh_client.execute_command(
+                success, _stdout, stderr = ssh_client.execute_command(
                     f'test -f "{remote_file_path}"'
                 )
                 if not success:
@@ -537,7 +538,7 @@ class RemoteStrmManager:
                     return True  # 文件不存在也算删除成功
 
                 # 删除文件
-                success, stdout, stderr = ssh_client.execute_command(
+                success, _stdout, stderr = ssh_client.execute_command(
                     f'rm -f "{remote_file_path}"'
                 )
                 if not success:
@@ -571,7 +572,7 @@ class RemoteStrmManager:
                 remote_dir_path = str(strm_dir_path)
 
                 # 检查目录是否存在
-                success, stdout, stderr = ssh_client.execute_command(
+                success, _stdout, stderr = ssh_client.execute_command(
                     f'test -d "{remote_dir_path}"'
                 )
                 if not success:
@@ -579,7 +580,7 @@ class RemoteStrmManager:
                     return True  # 目录不存在也算删除成功
 
                 # 删除目录及其内容
-                success, stdout, stderr = ssh_client.execute_command(
+                success, _stdout, stderr = ssh_client.execute_command(
                     f'rm -rf "{remote_dir_path}"'
                 )
                 if not success:
@@ -823,7 +824,7 @@ def list_remote_directory_files(
     hostname: str = STRM_RSYNC_DEST_SERVER,
     username: str = "root",
     recursive: bool = False,
-    file_extensions: list = None,
+    file_extensions: list | None = None,
     include_directories: bool = True,
     include_hidden: bool = False,
 ) -> list:

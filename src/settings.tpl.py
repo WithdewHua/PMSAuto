@@ -1,4 +1,3 @@
-#!/usr/bin/env python
 # Author: WithdewHua
 
 # 日志设置

@@ -1,8 +1,6 @@
-#!/usr/bin/env python
 #
 # Author: WithdewHua
 #
-
 
 import argparse
 import os
@@ -15,6 +13,8 @@ from datetime import date
 
 import anitopy
 import qbittorrentapi
+from tmdbv3api.exceptions import TMDbException
+
 from src.autorclone import auto_rclone
 from src.log import logger
 from src.media_handle import handle_local_media, media_handle
@@ -40,7 +40,6 @@ from src.utils import (
     sumarize_tags,
     to_int,
 )
-from tmdbv3api.exceptions import TMDbException
 
 if not os.path.exists(DATA_DIR):
     os.makedirs(DATA_DIR, exist_ok=True)
@@ -268,7 +267,7 @@ def main(src_dir=""):
                             )
 
                         # 非媒体库目录
-                        if category not in CATEGORY_SETTINGS_MAPPING.keys():
+                        if category not in CATEGORY_SETTINGS_MAPPING:
                             if "up_done" in tags and "no_seed" in tags:
                                 logger.info(
                                     f"{torrent.name} is completed and uploaded, cleaning up..."
@@ -297,16 +296,10 @@ def main(src_dir=""):
                             continue
 
                         # init flags
-                        is_movie = (
-                            True if re.search(r"Movies|Concerts", category) else False
-                        )
-                        is_nc17 = True if re.search(r"NC17-Movies", category) else False
-                        query_flag = (
-                            True
-                            if not re.search(r"NSFW|Music|Hentai", category)
-                            else False
-                        )
-                        is_anime = True if re.search(r"Anime", category) else False
+                        is_movie = bool(re.search(r"Movies|Concerts", category))
+                        is_nc17 = bool(re.search(r"NC17-Movies", category))
+                        query_flag = not re.search(r"NSFW|Music|Hentai", category)
+                        is_anime = bool(re.search(r"Anime", category))
                         is_documentary, is_variety = False, False
                         if "no_query" in tags:
                             query_flag = False
@@ -564,8 +557,9 @@ def main(src_dir=""):
                                         continue
                                 # 否则通过种子名字进行查询
                                 else:
-                                    tv_year_deviation = 0 if not year_tag else 0
-                                    movie_year_deviation = 0 if not year_tag else 0
+                                    # year_deviation 恒为 0(不做年份回退)
+                                    tv_year_deviation = 0
+                                    movie_year_deviation = 0
 
                                     # anime 种子名比较特殊,进行特殊处理
                                     if "Anime" in category:
@@ -616,71 +610,16 @@ def main(src_dir=""):
                                                 name,
                                             )
                                             if cn_match:
-                                                if query_flag:
-                                                    if not local_record:
-                                                        # query tmdb with chinese or other language
-                                                        for i in range(2):
-                                                            _g = i + 1
-                                                            if is_movie:
-                                                                tmdb_info = tmdb.get_info_from_tmdb(
-                                                                    {
-                                                                        "query": cn_match.group(
-                                                                            _g
-                                                                        ),
-                                                                        "year": int(
-                                                                            year
-                                                                        ),
-                                                                    },
-                                                                    year_deviation=movie_year_deviation,
-                                                                )
-                                                            else:
-                                                                tmdb_info = tmdb.get_info_from_tmdb(
-                                                                    {
-                                                                        "query": cn_match.group(
-                                                                            _g
-                                                                        ),
-                                                                        "first_air_date_year": int(
-                                                                            year
-                                                                        ),
-                                                                    },
-                                                                    year_deviation=tv_year_deviation,
-                                                                    season=season,
-                                                                    season_year=season_year,
-                                                                )
-                                                            tmdb_name = tmdb_info.get(
-                                                                "tmdb_name"
-                                                            )
-                                                            tmdb_id = tmdb_info.get(
-                                                                "tmdb_id"
-                                                            )
-                                                            is_anime = tmdb_info.get(
-                                                                "is_anime"
-                                                            )
-                                                            is_documentary = (
-                                                                tmdb_info.get(
-                                                                    "is_documentary"
-                                                                )
-                                                            )
-                                                            is_variety = tmdb_info.get(
-                                                                "is_variety"
-                                                            )
-                                                            is_nc17 = tmdb_info.get(
-                                                                "is_nc17"
-                                                            )
-                                                            if tmdb_name:
-                                                                break
-                                                save_name = (
-                                                    f"[{cn_match.group(1)}] {cn_match.group(2)} ({year})"
-                                                    if not tmdb_name
-                                                    else tmdb_name
-                                                )
-                                            else:
-                                                if query_flag:
-                                                    if not local_record:
+                                                if query_flag and not local_record:
+                                                    # query tmdb with chinese or other language
+                                                    for i in range(2):
+                                                        _g = i + 1
                                                         if is_movie:
                                                             tmdb_info = tmdb.get_info_from_tmdb(
                                                                 {
-                                                                    "query": name,
+                                                                    "query": cn_match.group(
+                                                                        _g
+                                                                    ),
                                                                     "year": int(year),
                                                                 },
                                                                 year_deviation=movie_year_deviation,
@@ -688,7 +627,9 @@ def main(src_dir=""):
                                                         else:
                                                             tmdb_info = tmdb.get_info_from_tmdb(
                                                                 {
-                                                                    "query": name,
+                                                                    "query": cn_match.group(
+                                                                        _g
+                                                                    ),
                                                                     "first_air_date_year": int(
                                                                         year
                                                                     ),
@@ -715,6 +656,47 @@ def main(src_dir=""):
                                                         is_nc17 = tmdb_info.get(
                                                             "is_nc17"
                                                         )
+                                                        if tmdb_name:
+                                                            break
+                                                save_name = (
+                                                    f"[{cn_match.group(1)}] {cn_match.group(2)} ({year})"
+                                                    if not tmdb_name
+                                                    else tmdb_name
+                                                )
+                                            else:
+                                                if query_flag and not local_record:
+                                                    if is_movie:
+                                                        tmdb_info = tmdb.get_info_from_tmdb(
+                                                            {
+                                                                "query": name,
+                                                                "year": int(year),
+                                                            },
+                                                            year_deviation=movie_year_deviation,
+                                                        )
+                                                    else:
+                                                        tmdb_info = tmdb.get_info_from_tmdb(
+                                                            {
+                                                                "query": name,
+                                                                "first_air_date_year": int(
+                                                                    year
+                                                                ),
+                                                            },
+                                                            year_deviation=tv_year_deviation,
+                                                            season=season,
+                                                            season_year=season_year,
+                                                        )
+                                                    tmdb_name = tmdb_info.get(
+                                                        "tmdb_name"
+                                                    )
+                                                    tmdb_id = tmdb_info.get("tmdb_id")
+                                                    is_anime = tmdb_info.get("is_anime")
+                                                    is_documentary = tmdb_info.get(
+                                                        "is_documentary"
+                                                    )
+                                                    is_variety = tmdb_info.get(
+                                                        "is_variety"
+                                                    )
+                                                    is_nc17 = tmdb_info.get("is_nc17")
                                                     save_name = (
                                                         name + " " + f"({year})"
                                                         if not tmdb_name
@@ -934,6 +916,7 @@ def main(src_dir=""):
                                     ["rclone", "ls", f"{google_drive_save_path}"],
                                     encoding="utf-8",
                                     capture_output=True,
+                                    check=False,
                                 )
                                 # 空文件夹或者无文件夹，说明上传失败了，不再处理该种子，等待下轮处理
                                 if rslt.returncode or (not rslt.stdout):
@@ -954,7 +937,8 @@ def main(src_dir=""):
                                                 "rclone",
                                                 "purge",
                                                 f"{google_drive_save_path}/Sample",
-                                            ]
+                                            ],
+                                            check=False,
                                         )
                                         if rslt.returncode:
                                             logger.error(

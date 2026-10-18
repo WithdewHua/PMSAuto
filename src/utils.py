@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-
 import json
 import os
 import re
@@ -9,7 +7,6 @@ import threading
 import time
 from copy import deepcopy
 from pathlib import Path
-from typing import Union
 
 from src.http_session import get_http_session
 from src.log import logger
@@ -107,18 +104,32 @@ def send_tg_msg(chat_id, text, parse_mode="markdownv2"):
             break
 
 
+# remove_empty_folder 的默认目录列表(模块级常量,避免用可变对象做默认参数)
+DEFAULT_EMPTY_FOLDER_CATEGORIES = [
+    "Anime",
+    "Movies",
+    "TVShows",
+    "NSFW",
+    "NC17-Movies",
+    "Concerts",
+]
+
+
 def remove_empty_folder(
     root="/Media/Inbox",
-    folders=["Anime", "Movies", "TVShows", "NSFW", "NC17-Movies", "Concerts"],
+    folders=None,
     remove_root_folder=False,
-    exclude_filter: str = None,
-    delete_file_filter: str = None,
+    exclude_filter: str | None = None,
+    delete_file_filter: str | None = None,
 ):
     """Remove empty folder
     args:
         exclude_filter: folders to exclude
         delete_file_filter: folders only contains the specified file will be deleted
     """
+
+    if folders is None:
+        folders = list(DEFAULT_EMPTY_FOLDER_CATEGORIES)
 
     if not folders:
         folders = [root]
@@ -152,9 +163,7 @@ def remove_empty_folder(
 
 
 def is_filename_length_gt_255(filename, extra_len=0):
-    if len(filename.encode("utf-8")) + extra_len > 255:
-        return True
-    return False
+    return len(filename.encode("utf-8")) + extra_len > 255
 
 
 def sumarize_tags(ori_tags: list[str], new_tags: list[str]) -> list[str]:
@@ -190,7 +199,7 @@ def remove_original_title_from_file(path: str) -> None:
         logger.info(f"Renaming {file.name} to {new_name}")
 
 
-def iterdir_recursive(path: Union[str, Path]) -> list[Path]:
+def iterdir_recursive(path: str | Path) -> list[Path]:
     """递归获取指定路径下所有文件"""
     files = []
     for p in Path(path).iterdir():
@@ -223,6 +232,7 @@ def get_file_list(path):
             encoding="utf-8",
             shell=True,
             capture_output=True,
+            check=False,
         )
         if rslt.returncode:
             return False, f"Failed to check {path}: {rslt.stdout}"

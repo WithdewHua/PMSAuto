@@ -9,7 +9,6 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Optional
 
 # 添加项目根目录到 Python 路径
 sys.path.append(str(Path(__file__).resolve().parent.parent))
@@ -21,7 +20,7 @@ def traverse_rclone_remote(
     remote: str,
     path: str = "",
     mount_point: str = "",
-    suffix: Optional[list[str]] = None,
+    suffix: list[str] | None = None,
 ) -> list[Path]:
     """
     遍历 rclone remote，返回所有文件的路径列表
@@ -48,7 +47,7 @@ def traverse_rclone_remote(
         "--recursive",
         "--fast-list",
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if result.returncode != 0:
         logger.error(f"遍历 rclone remote 失败: {result.stderr}")
         return []

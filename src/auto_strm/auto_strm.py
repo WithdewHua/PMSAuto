@@ -7,7 +7,6 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
 from pathlib import Path
-from typing import Optional, Union
 from urllib.parse import unquote
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
@@ -106,7 +105,7 @@ def parse():
 
 def auto_strm(
     remote_folders: list[str],
-    strm_base_path: Union[str, Path] = Path(STRM_FILE_PATH),
+    strm_base_path: str | Path = Path(STRM_FILE_PATH),
     replace_prefix: bool = True,
     prefix: str = "/Media/",
     category_index: int = 2,
@@ -116,7 +115,7 @@ def auto_strm(
     increment=True,
     repair=True,
     dry_run: bool = False,
-    scan_threads: int = None,
+    scan_threads: int | None = None,
     interactive: bool = False,
     # Plex 扫描相关参数
     enable_plex_scan: bool = False,
@@ -357,7 +356,7 @@ def auto_strm(
 
     # 保存处理结果
     if not dry_run:
-        for remote_folder in folder_collections.keys():
+        for remote_folder in folder_collections:
             handled_persisted_file = (
                 f"{remote_folder.strip('/').replace('/', '_')}_handled.pkl"
             )
@@ -383,7 +382,7 @@ def auto_strm(
     logger.info("=" * 50)
 
     # 按文件夹显示详细统计
-    for remote_folder in folder_collections.keys():
+    for remote_folder in folder_collections:
         handled_count = len(all_handled[remote_folder])
         not_handled_count = len(all_not_handled[remote_folder])
         logger.info(f"{remote_folder}: 成功 {handled_count}, 失败 {not_handled_count}")
@@ -452,7 +451,7 @@ def generate_strm_cache(
 
 
 def print_not_handled_summary(
-    repair=True, handle=False, remote_folders: Optional[list[str]] = None
+    repair=True, handle=False, remote_folders: list[str] | None = None
 ):
     """打印未处理文件的汇总并处理"""
     remote_local_map = {}
@@ -465,7 +464,7 @@ def print_not_handled_summary(
     not_handled_files = defaultdict(list)
     for pkl_file in Path(DATA_DIR).glob("*_not_handled.pkl"):
         remote_folder = pkl_file.stem.removeprefix("").removesuffix("_not_handled")
-        if remote_local_map and remote_folder not in remote_local_map.keys():
+        if remote_local_map and remote_folder not in remote_local_map:
             continue
         with open(pkl_file, "rb") as f:
             not_handled = pickle.load(f)

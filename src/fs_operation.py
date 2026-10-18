@@ -1,7 +1,6 @@
 import os
 import re
 from pathlib import Path
-from typing import Union
 
 from src.log import logger
 from src.utils import is_filename_length_gt_255
@@ -12,11 +11,9 @@ def rename_media(old_path, new_path, dryrun=False, replace=True):
         if not replace:
             logger.warning(f"{os.path.basename(new_path)} exists in {new_path}")
             return True
-        else:
-            if not dryrun:
-                if os.path.isfile(new_path):
-                    logger.info(f"Removing existed file {new_path}")
-                    os.remove(new_path)
+        elif not dryrun and os.path.isfile(new_path):
+            logger.info(f"Removing existed file {new_path}")
+            os.remove(new_path)
     if not dryrun:
         if os.path.isdir(old_path) and os.path.exists(new_path):
             for path in os.listdir(old_path):
@@ -34,7 +31,7 @@ def rename_media(old_path, new_path, dryrun=False, replace=True):
     return True
 
 
-def check_and_handle_long_filename(folder: Union[str, Path], offset: int = 0):
+def check_and_handle_long_filename(folder: str | Path, offset: int = 0):
     """处理文件名过长的问题"""
     if isinstance(folder, str):
         folder = Path(folder)
@@ -53,7 +50,7 @@ def check_and_handle_long_filename(folder: Union[str, Path], offset: int = 0):
                 continue
 
 
-def remove_long_filename_file(folder: Union[str, Path], offset: int = 0):
+def remove_long_filename_file(folder: str | Path, offset: int = 0):
     if isinstance(folder, str):
         folder = Path(folder)
     for file in folder.rglob("*"):
@@ -99,8 +96,8 @@ def remove_specified_keyword_files(file, dryrun=False):
 
 def set_ownership(
     path: Path,
-    uid: Union[str, int],
-    gid: Union[str, int],
+    uid: str | int,
+    gid: str | int,
     recursive=True,
     start_prefix=None,
 ):
