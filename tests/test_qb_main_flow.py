@@ -1,0 +1,1010 @@
+"""``src/qb_rclone_auto_upload.py`` 的 ``main()`` 流程测试(完全离线)。
+
+这个文件覆盖 main() 的**完整流程**:正常入库、各分类、各种跳过条件、记录复用、
+失败处理。它是重构 main() 的安全网 —— 抽取函数时这些用例必须保持通过。
+
+与 ``test_qb_rclone_auto_upload.py`` 的分工:
+- 那个文件测纯函数(名称解析、集号、季数校验)与具体特性(年份兜底、通知汇总)
+- 这个文件测 main() 的整体流程与分支
+"""
+
+from qb_fakes import FakeTorrent
+
+import src.qb_rclone_auto_upload as app
+from tmdb_fakes import (
+    movie_details,
+    movie_result,
+    release_dates,
+    season_entry,
+    tv_details,
+    tv_result,
+)
+
+
+def setup_tv(api, tmdb_id, name, first_air_date, seasons, **details_kwargs):
+    """在替身里准备一部剧:按标题(可带年份)搜索 + 详情
+
+    搜索用 lambda 按年份过滤,忠实模拟 TMDB 的严格年份过滤行为。
+    """
+    year = int(first_air_date[:4])
+    api.tv_search[name] = lambda params: (
+        [tv_result(tmdb_id, name, first_air_date=first_air_date)]
+        if params.get("first_air_date_year") in (None, year)
+        else []
+    )
+    api.tv_details[str(tmdb_id)] = tv_details(
+        name=name,
+        original_name=details_kwargs.pop("original_name", name),
+        first_air_date=first_air_date,
+        seasons=seasons,
+        **details_kwargs,
+    )
+
+
+def setup_movie(api, tmdb_id, title, release_date, **details_kwargs):
+    year = int(release_date[:4])
+    api.movie_search[title] = lambda params: (
+        [movie_result(tmdb_id, title, release_date=release_date)]
+        if params.get("year") in (None, year)
+        else []
+    )
+    api.movie_details[str(tmdb_id)] = movie_details(
+        title=title,
+        original_title=details_kwargs.pop("original_title", title),
+        release_date=release_date,
+        **details_kwargs,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 正常入库
+# ---------------------------------------------------------------------------
+
+
+class TestHappyPath:
+    def test_tvshow_with_season(self, api, run_main):
+        """TVShows + 季数:上传到 Season NN,入库,打 up_done,写记录"""
+        setup_tv(
+            api,
+            95480,
+            "Slow Horses",
+            "2022-04-01",
+            [season_entry(1, "2022-04-01", 6)],
+        )
+
+        result = run_main(FakeTorrent("Slow.Horses.S01.2022.1080p.WEB-DL"))
+
+        assert result.exceptions == []
+        assert result.upload_dests == [
+            "GD-TVShows2:/Inbox/TVShows/Slow Horses (2022) {tmdb-95480}/Season 01"
+        ]
+        assert result.tagged_tags == [["up_done"]]
+        # media_handle 收到正确的路径与类型
+        assert result.handled_srcs == [
+            "/Media2/Inbox/TVShows/Slow Horses (2022) {tmdb-95480}/Season 01"
+        ]
+        assert result.media_handle_calls[0]["media_type"] == "tv"
+        assert result.media_handle_calls[0]["dst_path"] == "/Media2/TVShows"
+        assert result.media_handle_calls[0]["tmdb_id"] == "95480"
+        # 一条汇总通知
+        assert len(result.tg_msgs) == 1
+        assert "已入库 1" in result.tg_texts[0]
+        # 记录已写入(含尾随空格的 key)
+        record = app.MEDIA_INFO_CACHE.get("TVShows_Slow Horses _2022_S01_DL")
+        assert record["tmdb_id"] == "95480"
+        assert record["tmdb_name"] == "Slow Horses (2022) {tmdb-95480}"
+
+    def test_tvshow_without_season_fails_renaming(self, api, run_main):
+        """TVShows 但没有季数:走 Renaming failed(不做自动上传)"""
+        setup_tv(api, 95480, "Slow Horses", "2022-04-01", [])
+
+        result = run_main(FakeTorrent("Slow.Horses.2022.1080p.WEB-DL"))
+
+        assert result.exceptions == []
+        assert result.uploads == []
+        assert result.handled_srcs == []
+        assert result.tagged_tags == []
+        assert "处理失败 1" in result.tg_texts[0]
+
+    def test_movie(self, api, run_main):
+        """电影:上传到 Movies,media_type=movie"""
+        setup_movie(api, 27205, "Inception", "2010-07-16")
+        api.movie_release_dates["27205"] = release_dates(("US", ["PG-13"]))
+
+        result = run_main(
+            FakeTorrent("Inception.2010.1080p.BluRay.x264.mkv", category="Movies")
+        )
+
+        assert result.exceptions == []
+        assert result.upload_dests == [
+            "GD-Movies:/Inbox/Movies/Inception (2010) {tmdb-27205}"
+        ]
+        assert result.media_handle_calls[0]["media_type"] == "movie"
+        assert result.media_handle_calls[0]["dst_path"] == "/Media/Movies"
+        assert result.tagged_tags == [["up_done"]]
+
+    def test_movie_nc17_goes_to_separate_path(self, api, run_main):
+        """TMDB 分级为 NC-17 的电影:save_path 换成 Inbox/NC17-Movies"""
+        setup_movie(api, 27205, "Inception", "2010-07-16")
+        api.movie_release_dates["27205"] = release_dates(("US", ["NC-17"]))
+
+        result = run_main(
+            FakeTorrent("Inception.2010.1080p.BluRay.x264.mkv", category="Movies")
+        )
+
+        assert result.exceptions == []
+        assert result.upload_dests == [
+            "GD-Movies:/Inbox/NC17-Movies/Inception (2010) {tmdb-27205}"
+        ]
+
+    def test_movie_nc17_with_no_rating_tag_stays(self, api, run_main):
+        """带 no_rating 标签时不改路径"""
+        setup_movie(api, 27205, "Inception", "2010-07-16")
+        api.movie_release_dates["27205"] = release_dates(("US", ["NC-17"]))
+
+        result = run_main(
+            FakeTorrent(
+                "Inception.2010.1080p.BluRay.x264.mkv",
+                category="Movies",
+                tags="A-test, no_rating",
+            )
+        )
+
+        assert result.upload_dests == [
+            "GD-Movies:/Inbox/Movies/Inception (2010) {tmdb-27205}"
+        ]
+
+    def test_chinese_title_queries_with_chinese_name(self, api, run_main):
+        """中文名种子:先用中文查,命中即用"""
+        api.tv_search["漫长的季节"] = [
+            tv_result(205715, "漫长的季节", first_air_date="2023-04-22")
+        ]
+        api.tv_details["205715"] = tv_details(
+            name="漫长的季节",
+            original_name="The Long Season",
+            first_air_date="2023-04-22",
+            original_language="zh",
+            seasons=[season_entry(1, "2023-04-22", 12)],
+        )
+
+        result = run_main(
+            FakeTorrent("漫长的季节.The.Long.Season.S01.2023.1080p.WEB-DL")
+        )
+
+        assert result.exceptions == []
+        # original_language=zh 时 tmdb_name 用原始名(见 tmdb.get_info_from_tmdb_by_id)
+        assert result.upload_dests == [
+            "GD-TVShows2:/Inbox/TVShows/The Long Season (2023) {tmdb-205715}/Season 01"
+        ]
+
+    def test_anime_uses_anime_library(self, api, run_main):
+        """Anime 分类:用 GD-Anime,media_type=anime"""
+        api.tv_search["Black Butler"] = [tv_result(50712, "Black Butler")]
+        api.tv_details["50712"] = tv_details(
+            name="Black Butler",
+            original_name="Black Butler",
+            first_air_date="2008-10-02",
+            seasons=[season_entry(4, "2024-04-13", 11)],
+        )
+
+        result = run_main(
+            FakeTorrent(
+                "Black.Butler.S04.2024.1080p.BluRay.Remux.AVC.FLAC.2.0-AnimeF@ADE",
+                category="Anime",
+            )
+        )
+
+        assert result.exceptions == []
+        assert result.upload_dests == [
+            "GD-Anime:/Inbox/Anime/Black Butler (2008) {tmdb-50712}/Season 04"
+        ]
+        assert result.media_handle_calls[0]["media_type"] == "anime"
+        assert result.media_handle_calls[0]["dst_path"] == "/Media/Anime"
+
+    def test_variety_show_uses_variety_library(self, api, run_main):
+        """TMDB 判定为综艺:library 用 VarietyShows(但 rclone 仍是 GD-TVShows2)"""
+        setup_tv(
+            api,
+            95480,
+            "Slow Horses",
+            "2022-04-01",
+            [season_entry(1, "2022-04-01", 6)],
+            genres=[{"id": 10764, "name": "Reality"}],
+        )
+
+        result = run_main(FakeTorrent("Slow.Horses.S01.2022.1080p.WEB-DL"))
+
+        assert result.exceptions == []
+        assert result.upload_dests == [
+            "GD-TVShows2:/Inbox/TVShows/Slow Horses (2022) {tmdb-95480}/Season 01"
+        ]
+        assert result.media_handle_calls[0]["dst_path"] == "/Media2/VarietyShows"
+
+    def test_documentary_uses_documentary_library(self, api, run_main):
+        """TMDB 判定为纪录片:library 用 Documentary"""
+        setup_tv(
+            api,
+            95480,
+            "Slow Horses",
+            "2022-04-01",
+            [season_entry(1, "2022-04-01", 6)],
+            genres=[{"id": 99, "name": "Documentary"}],
+        )
+
+        result = run_main(FakeTorrent("Slow.Horses.S01.2022.1080p.WEB-DL"))
+
+        assert result.exceptions == []
+        assert result.media_handle_calls[0]["dst_path"] == "/Media2/Documentary"
+
+
+# ---------------------------------------------------------------------------
+# 不查询 TMDB 的分类
+# ---------------------------------------------------------------------------
+
+
+class TestNoQueryCategories:
+    def test_nsfw_skips_tmdb_and_goes_to_nsfw(self, api, run_main):
+        """NSFW:不查 TMDB,不打 T 标签,media_type=av"""
+        result = run_main(
+            FakeTorrent("Some.NSFW.Movie.2024.1080p.mkv", category="NSFW")
+        )
+
+        assert result.exceptions == []
+        assert api.tv_search_calls == []
+        assert api.movie_search_calls == []
+        assert result.upload_dests == [
+            "GD-NSFW:/Inbox/NSFW/Some.NSFW.Movie.2024.1080p.mkv"
+        ]
+        assert result.media_handle_calls[0]["media_type"] == "av"
+        # NSFW 自动带上 no_seed -> 上传后直接删除种子和文件,不打 up_done
+        assert result.tagged_tags == []
+        assert result.deleted == [
+            {"delete_files": True, "torrent_hashes": "deadbeef" * 5}
+        ]
+
+    def test_music_skips_tmdb_and_goes_to_music(self, api, run_main):
+        """Music:不查 TMDB,save_path=Music,media_type=music"""
+        result = run_main(FakeTorrent("Some.Album.2024.FLAC.mkv", category="Music"))
+
+        assert result.exceptions == []
+        assert api.tv_search_calls == []
+        assert result.upload_dests == ["GD-Music:/Music/Some.Album.2024.FLAC.mkv"]
+        assert result.media_handle_calls[0]["media_type"] == "music"
+        assert result.media_handle_calls[0]["dst_path"] == "/Media/Music"
+
+    def test_music_format_tag_uses_singer_album_path(self, api, run_main):
+        """带 format 标签的音乐:save_name 变成 歌手/专辑,dst 里带歌手子目录"""
+        result = run_main(
+            FakeTorrent("Some-Artist-Album-LeagueCD.mkv", category="Music")
+        )
+
+        assert result.exceptions == []
+        # LeagueCD 触发 format 标签 → 按第一个 "-" 切成 歌手/专辑
+        assert result.upload_dests == ["GD-Music:/Music/Some/Artist-Album-LeagueCD.mkv"]
+        assert result.media_handle_calls[0]["dst_path"] == "/Media/Music/Some"
+
+    def test_no_query_tag_skips_tmdb(self, api, run_main):
+        """no_query 标签:即使 TVShows 也不查 TMDB"""
+        result = run_main(
+            FakeTorrent("Slow.Horses.S01.2022.1080p.WEB-DL", tags="A-test, no_query")
+        )
+
+        assert result.exceptions == []
+        assert api.tv_search_calls == []
+        # 不查询 -> 没有 tmdb_name -> 不会走 Renaming failed(query_flag=False)
+        assert result.upload_dests == [
+            "GD-TVShows2:/Inbox/TVShows/Slow.Horses.S01.2022.1080p.WEB-DL/Season 01"
+        ]
+
+
+# ---------------------------------------------------------------------------
+# 跳过条件
+# ---------------------------------------------------------------------------
+
+
+class TestSkipConditions:
+    def test_recently_completed_is_skipped(self, api, run_main):
+        """完成不足 60 秒:跳过(等文件系统稳定)"""
+        result = run_main(
+            FakeTorrent("Slow.Horses.S01.2022.1080p.WEB-DL", completion_on=980),
+            now=1000.0,
+        )
+
+        assert result.exceptions == []
+        assert result.uploads == []
+        assert result.tagged_tags == []
+        assert result.tg_msgs == []
+
+    def test_unknown_category_is_skipped(self, api, run_main):
+        """分类不在 CATEGORY_SETTINGS_MAPPING 里:静默跳过(连通知都不发)"""
+        result = run_main(FakeTorrent("Some.Show.S01.2022.mkv", category="Unknown"))
+
+        assert result.exceptions == []
+        assert result.uploads == []
+        assert result.tagged_tags == []
+        # 静默:不会去查 TMDB,也不会报 Renaming failed
+        assert api.tv_search_calls == []
+        assert result.tg_msgs == []
+
+    def test_ignore_tag_is_skipped(self, api, run_main):
+        """ignore 标签:跳过"""
+        result = run_main(
+            FakeTorrent("Slow.Horses.S01.2022.1080p.WEB-DL", tags="A-test, ignore")
+        )
+
+        assert result.exceptions == []
+        assert result.uploads == []
+        assert result.tagged_tags == []
+
+    def test_ignore_with_no_seed_deletes_torrent(self, api, run_main):
+        """ignore + no_seed:删除种子和文件"""
+        result = run_main(
+            FakeTorrent(
+                "Slow.Horses.S01.2022.1080p.WEB-DL",
+                tags="A-test, ignore, no_seed",
+            )
+        )
+
+        assert result.exceptions == []
+        assert result.uploads == []
+        assert result.deleted == [
+            {"delete_files": True, "torrent_hashes": "deadbeef" * 5}
+        ]
+
+    def test_zero_downloaded_gets_ignore_tag(self, api, run_main):
+        """下载量为 0(辅种):打 ignore 标签并跳过"""
+        result = run_main(
+            FakeTorrent("Slow.Horses.S01.2022.1080p.WEB-DL", downloaded=0)
+        )
+
+        assert result.exceptions == []
+        assert result.uploads == []
+        assert result.tagged_tags == [["ignore"]]
+
+    def test_not_uploading_state_is_skipped(self, api, run_main):
+        """未完成下载:跳过"""
+        result = run_main(
+            FakeTorrent(
+                "Slow.Horses.S01.2022.1080p.WEB-DL",
+                progress=0.5,
+                state="downloading",
+            )
+        )
+
+        assert result.exceptions == []
+        assert result.uploads == []
+        assert result.tg_msgs == []
+
+    def test_completed_progress_is_processed_regardless_of_state(self, api, run_main):
+        """progress==1 时即使 state 不在 uploading/forcedUP 里也要处理
+
+        条件是两个分支的或:``progress == 1 or state in ["uploading", "forcedUP"]``。
+        做种中的种子常见状态是 stalledUP / pausedUP。
+        """
+        setup_tv(
+            api,
+            95480,
+            "Slow Horses",
+            "2022-04-01",
+            [season_entry(1, "2022-04-01", 6)],
+        )
+
+        result = run_main(
+            FakeTorrent(
+                "Slow.Horses.S01.2022.1080p.WEB-DL",
+                progress=1,
+                state="stalledUP",
+            )
+        )
+
+        assert result.exceptions == []
+        assert result.upload_dests == [
+            "GD-TVShows2:/Inbox/TVShows/Slow Horses (2022) {tmdb-95480}/Season 01"
+        ]
+
+    def test_empty_tags_string_does_not_write_empty_tag(self, api, run_main):
+        """torrent.tags 为空字符串时不往记录里写空标签
+
+        ``"".split(", ")`` 得到 ``[""]``,必须先去掉这个空串。
+        """
+        setup_tv(
+            api,
+            95480,
+            "Slow Horses",
+            "2022-04-01",
+            [season_entry(1, "2022-04-01", 6)],
+        )
+
+        result = run_main(FakeTorrent("Slow.Horses.S01.2022.1080p.WEB-DL", tags=""))
+
+        assert result.exceptions == []
+        assert result.upload_dests == [
+            "GD-TVShows2:/Inbox/TVShows/Slow Horses (2022) {tmdb-95480}/Season 01"
+        ]
+        record = app.MEDIA_INFO_CACHE.get("TVShows_Slow Horses _2022_S01_DL")
+        assert record["tags"] == []
+
+    def test_error_state_notifies(self, api, run_main):
+        """种子处于 error 状态:通知需要检查"""
+        result = run_main(
+            FakeTorrent(
+                "Slow.Horses.S01.2022.1080p.WEB-DL",
+                progress=0.5,
+                state="error",
+            )
+        )
+
+        assert result.exceptions == []
+        assert result.uploads == []
+        assert "处理失败 1" in result.tg_texts[0]
+        assert "error" in result.tg_texts[0]
+
+    def test_skip_upload_tag(self, api, run_main):
+        """skip_upload 标签:跳过并写入记录(让同 key 的种子也跳过)"""
+        setup_tv(
+            api,
+            95480,
+            "Slow Horses",
+            "2022-04-01",
+            [season_entry(1, "2022-04-01", 6)],
+        )
+
+        result = run_main(
+            FakeTorrent("Slow.Horses.S01.2022.1080p.WEB-DL", tags="A-test, skip_upload")
+        )
+
+        assert result.exceptions == []
+        assert result.uploads == []
+        assert result.handled_srcs == []
+        assert result.tagged_tags == []
+        # 记录里写入了 skip_upload
+        record = app.MEDIA_INFO_CACHE.get("TVShows_Slow Horses _2022_S01_DL")
+        assert "skip_upload" in record["tags"]
+
+    def test_record_skip_upload_skips_same_key(self, api, run_main):
+        """记录里有 skip_upload:同 key 的种子也跳过"""
+        result = run_main(
+            FakeTorrent("Slow.Horses.S01.2022.1080p.WEB-DL"),
+            records={
+                "TVShows_Slow Horses _2022_S01_DL": {
+                    "tags": ["skip_upload"],
+                    "category": "TVShows",
+                }
+            },
+        )
+
+        assert result.exceptions == []
+        assert result.uploads == []
+        assert result.tagged_tags == []
+
+    def test_force_upload_bypasses_skip_upload(self, api, run_main):
+        """force_upload 标签:绕过记录里的 skip_upload"""
+        setup_tv(
+            api,
+            95480,
+            "Slow Horses",
+            "2022-04-01",
+            [season_entry(1, "2022-04-01", 6)],
+        )
+
+        result = run_main(
+            FakeTorrent(
+                "Slow.Horses.S01.2022.1080p.WEB-DL",
+                tags="A-test, force_upload",
+            ),
+            records={
+                "TVShows_Slow Horses _2022_S01_DL": {
+                    "tags": ["skip_upload", "T95480", "S01"],
+                    "category": "TVShows",
+                    "tmdb_name": "Slow Horses (2022) {tmdb-95480}",
+                    "tmdb_id": "95480",
+                }
+            },
+        )
+
+        assert result.exceptions == []
+        assert result.upload_dests == [
+            "GD-TVShows2:/Inbox/TVShows/Slow Horses (2022) {tmdb-95480}/Season 01"
+        ]
+
+    def test_force_upload_with_record_lacking_tmdb_id_fails(self, api, run_main):
+        """记录里没有 tmdb_id 时,force_upload 也救不回来
+
+        skip_upload 写进记录的是 ``{"tags": [...], "category": ...}``,不含 tmdb_id;
+        而查询分支的条件是 ``query_flag and not local_record``,记录存在就不再查 TMDB,
+        于是 tmdb_name 一直是空 -> 走 Renaming failed。
+        要上传只能先删掉这条记录。
+        """
+        setup_tv(
+            api,
+            95480,
+            "Slow Horses",
+            "2022-04-01",
+            [season_entry(1, "2022-04-01", 6)],
+        )
+
+        result = run_main(
+            FakeTorrent(
+                "Slow.Horses.S01.2022.1080p.WEB-DL",
+                tags="A-test, force_upload",
+            ),
+            records={
+                "TVShows_Slow Horses _2022_S01_DL": {
+                    "tags": ["skip_upload"],
+                    "category": "TVShows",
+                }
+            },
+        )
+
+        assert result.exceptions == []
+        assert api.tv_search_calls == []
+        assert result.uploads == []
+        assert "处理失败 1" in result.tg_texts[0]
+
+    def test_up_done_without_no_seed_does_nothing(self, api, run_main):
+        """up_done 但没有 no_seed:什么都不做(继续做种)"""
+        result = run_main(
+            FakeTorrent("Slow.Horses.S01.2022.1080p.WEB-DL", tags="A-test, up_done")
+        )
+
+        assert result.exceptions == []
+        assert result.uploads == []
+        assert result.deleted == []
+        assert result.tagged_tags == []
+
+    def test_up_done_with_no_seed_deletes(self, api, run_main):
+        """up_done + no_seed:已入库,删除种子和文件"""
+        result = run_main(
+            FakeTorrent(
+                "Slow.Horses.S01.2022.1080p.WEB-DL",
+                tags="A-test, up_done, no_seed",
+            )
+        )
+
+        assert result.exceptions == []
+        assert result.uploads == []
+        assert result.deleted == [
+            {"delete_files": True, "torrent_hashes": "deadbeef" * 5}
+        ]
+
+    def test_end_without_up_done_removes_record_after_upload(self, api, run_main):
+        """end 但没有 up_done:照常上传,上传后删记录并打 ignore
+
+        这是 ``if local_record and "end" in tags`` 那条分支(在 up_done 分支之外),
+        用于"处理完就不再需要记录"的种子。
+        """
+        setup_tv(
+            api,
+            95480,
+            "Slow Horses",
+            "2022-04-01",
+            [season_entry(1, "2022-04-01", 6)],
+        )
+
+        result = run_main(
+            FakeTorrent("Slow.Horses.S01.2022.1080p.WEB-DL", tags="A-test, end"),
+            records={
+                "TVShows_Slow Horses _2022_S01_DL": {
+                    "tags": ["A-test", "end", "T95480", "S01"],
+                    "category": "TVShows",
+                    "tmdb_name": "Slow Horses (2022) {tmdb-95480}",
+                    "tmdb_id": "95480",
+                }
+            },
+        )
+
+        assert result.exceptions == []
+        assert result.upload_dests == [
+            "GD-TVShows2:/Inbox/TVShows/Slow Horses (2022) {tmdb-95480}/Season 01"
+        ]
+        assert result.tagged_tags == [["up_done"], ["ignore"]]
+        assert app.MEDIA_INFO_CACHE.get("TVShows_Slow Horses _2022_S01_DL") is None
+
+    def test_up_done_with_end_removes_record(self, api, run_main):
+        """up_done + end:删除记录并打 ignore 标签"""
+        result = run_main(
+            FakeTorrent(
+                "Slow.Horses.S01.2022.1080p.WEB-DL", tags="A-test, up_done, end"
+            ),
+            records={
+                "TVShows_Slow Horses _2022_S01_DL": {
+                    "tags": ["A-test"],
+                    "category": "TVShows",
+                }
+            },
+        )
+
+        assert result.exceptions == []
+        assert result.tagged_tags == [["ignore"]]
+        assert app.MEDIA_INFO_CACHE.get("TVShows_Slow Horses _2022_S01_DL") is None
+
+
+# ---------------------------------------------------------------------------
+# 记录复用(不重新查询 TMDB)
+# ---------------------------------------------------------------------------
+
+
+class TestRecordReuse:
+    def test_record_hit_reuses_tmdb_name(self, api, run_main):
+        """记录命中且 T 标签一致:直接用记录里的 tmdb_name,不查询"""
+        api.tv_details["95480"] = tv_details(
+            name="Slow Horses",
+            original_name="Slow Horses",
+            first_air_date="2022-04-01",
+            seasons=[season_entry(1, "2022-04-01", 6)],
+        )
+
+        result = run_main(
+            FakeTorrent(
+                "Slow.Horses.S01.2022.1080p.WEB-DL", tags="A-test, T95480, S01"
+            ),
+            records={
+                "TVShows_Slow Horses _2022_S01_DL": {
+                    "tags": ["A-test", "T95480", "S01"],
+                    "category": "TVShows",
+                    "tmdb_name": "Slow Horses (2022) {tmdb-95480}",
+                    "tmdb_id": "95480",
+                }
+            },
+        )
+
+        assert result.exceptions == []
+        # 没有按标题查询(只按 id 查了详情)
+        assert api.tv_search_calls == []
+        assert result.upload_dests == [
+            "GD-TVShows2:/Inbox/TVShows/Slow Horses (2022) {tmdb-95480}/Season 01"
+        ]
+
+    def test_tmdb_id_tag_drives_lookup(self, api, run_main):
+        """有 T 标签:按 id 查详情,不按标题搜索"""
+        api.tv_details["95480"] = tv_details(
+            name="Slow Horses",
+            original_name="Slow Horses",
+            first_air_date="2022-04-01",
+            seasons=[season_entry(1, "2022-04-01", 6)],
+        )
+
+        result = run_main(
+            FakeTorrent("Slow.Horses.S01.2022.1080p.WEB-DL", tags="A-test, T95480")
+        )
+
+        assert result.exceptions == []
+        assert api.tv_search_calls == []
+        assert result.upload_dests == [
+            "GD-TVShows2:/Inbox/TVShows/Slow Horses (2022) {tmdb-95480}/Season 01"
+        ]
+
+    def test_year_tag_overrides_torrent_year(self, api, run_main):
+        """Y 标签:覆盖种子名里的年份"""
+        setup_tv(
+            api,
+            95480,
+            "Slow Horses",
+            "2022-04-01",
+            [season_entry(1, "2022-04-01", 6)],
+        )
+
+        result = run_main(
+            FakeTorrent("Slow.Horses.S01.2024.1080p.WEB-DL", tags="A-test, Y2022")
+        )
+
+        assert result.exceptions == []
+        assert result.upload_dests == [
+            "GD-TVShows2:/Inbox/TVShows/Slow Horses (2022) {tmdb-95480}/Season 01"
+        ]
+
+    def test_season_tag_overrides_torrent_season(self, api, run_main):
+        """S 标签:覆盖种子名里的季数"""
+        setup_tv(
+            api,
+            95480,
+            "Slow Horses",
+            "2022-04-01",
+            [
+                season_entry(1, "2022-04-01", 6),
+                season_entry(2, "2024-09-04", 6),
+            ],
+        )
+
+        result = run_main(
+            FakeTorrent("Slow.Horses.S01.2022.1080p.WEB-DL", tags="A-test, S02")
+        )
+
+        assert result.exceptions == []
+        assert result.upload_dests == [
+            "GD-TVShows2:/Inbox/TVShows/Slow Horses (2022) {tmdb-95480}/Season 02"
+        ]
+
+
+# ---------------------------------------------------------------------------
+# 失败处理
+# ---------------------------------------------------------------------------
+
+
+class TestFailureHandling:
+    def test_rclone_failure_notifies(self, api, run_main):
+        """rclone 上传失败:通知,不打 up_done
+
+        注意(既有行为,非本次改动引入):``auto_rclone`` 的 except 分支没有
+        ``continue``,所以失败后仍会走到 ``handle_flag = True`` 并调用
+        media_handle —— 即把本地 Inbox 的文件整理进媒体库,只是没有上传到 GD。
+        副作用是下一轮 ``src_path`` 已不存在,会一直报"读取文件列表失败",
+        该种子永远拿不到 up_done(GD 备份静默缺失)。
+        """
+        setup_tv(
+            api,
+            95480,
+            "Slow Horses",
+            "2022-04-01",
+            [season_entry(1, "2022-04-01", 6)],
+        )
+
+        result = run_main(
+            FakeTorrent("Slow.Horses.S01.2022.1080p.WEB-DL"),
+            rclone_error=RuntimeError("403 rate limit"),
+        )
+
+        assert result.exceptions == []
+        # 没有 up_done(下一轮会重试上传)
+        assert result.tagged_tags == []
+        assert "处理失败 1" in result.tg_texts[0]
+        assert "403 rate limit" in result.tg_texts[0]
+        # 但仍然整理了本地文件
+        assert result.handled_srcs == [
+            "/Media2/Inbox/TVShows/Slow Horses (2022) {tmdb-95480}/Season 01"
+        ]
+
+    def test_media_handle_failure_is_retried_later(self, api, run_main):
+        """media_handle 失败:记入 to_handle 等待后续重试"""
+        setup_tv(
+            api,
+            95480,
+            "Slow Horses",
+            "2022-04-01",
+            [season_entry(1, "2022-04-01", 6)],
+        )
+
+        result = run_main(
+            FakeTorrent("Slow.Horses.S01.2022.1080p.WEB-DL"),
+            media_handle_error=RuntimeError("mount not ready"),
+        )
+
+        assert result.exceptions == []
+        # 上传成功(打了 up_done),但入库失败
+        assert result.tagged_tags == [["up_done"]]
+        assert "处理失败 1" in result.tg_texts[0]
+        assert "自动整理失败" in result.tg_texts[0]
+        # 记入 to_handle_media.json
+        import os
+
+        from src.utils import load_json
+
+        to_handle = load_json(os.path.join(app.DATA_DIR, "to_handle_media.json"))
+        assert "Slow.Horses.S01.2022.1080p.WEB-DL" in to_handle
+        assert to_handle["Slow.Horses.S01.2022.1080p.WEB-DL"]["tmdb_id"] == "95480"
+
+    def test_handled_limit_breaks_round(self, api, run_main):
+        """一轮最多处理 3 个种子"""
+        setup_tv(
+            api,
+            95480,
+            "Slow Horses",
+            "2022-04-01",
+            [season_entry(1, "2022-04-01", 6)],
+        )
+
+        result = run_main(
+            [
+                FakeTorrent("Slow.Horses.S01.2022.1080p.WEB-DL", hash=f"{i:040d}")
+                for i in range(5)
+            ]
+        )
+
+        assert result.exceptions == []
+        assert len(result.handled_srcs) == 3
+        assert len(result.uploads) == 3
+
+    def test_torrent_exception_does_not_stop_round(self, api, run_main):
+        """单个种子抛异常不影响同轮其他种子"""
+        setup_tv(
+            api,
+            95480,
+            "Slow Horses",
+            "2022-04-01",
+            [season_entry(1, "2022-04-01", 6)],
+        )
+        # 第一个种子的详情查不到 -> get_info_from_tmdb_by_id 抛异常
+        # 用 T 标签强制走按 id 查详情的分支
+        bad = FakeTorrent("Bad.Show.S01.2022.1080p.WEB-DL", tags="A-test, T99999")
+        good = FakeTorrent("Slow.Horses.S01.2022.1080p.WEB-DL")
+
+        result = run_main([bad, good])
+
+        # 第二个种子正常入库
+        assert result.upload_dests == [
+            "GD-TVShows2:/Inbox/TVShows/Slow Horses (2022) {tmdb-95480}/Season 01"
+        ]
+
+
+# ---------------------------------------------------------------------------
+# MoviePilot
+# ---------------------------------------------------------------------------
+
+
+class TestMoviePilot:
+    def test_moviepilot_tag_sets_category_and_removes_tag(self, api, run_main):
+        """MOVIEPILOT 标签:按 save_path 目录名设置分类,并移除该标签"""
+        setup_tv(
+            api,
+            95480,
+            "Slow Horses",
+            "2022-04-01",
+            [season_entry(1, "2022-04-01", 6)],
+        )
+
+        result = run_main(
+            FakeTorrent(
+                "Slow.Horses.S01.2022.1080p.WEB-DL",
+                category="Unknown",
+                tags="A-test, MOVIEPILOT",
+                save_path="/Media2/Inbox/TVShows/",
+            )
+        )
+
+        assert result.exceptions == []
+        # 分类被改成 save_path 的目录名
+        assert result.qbt.categories_set == [
+            ((), {"category": "TVShows", "torrent_hashes": "deadbeef" * 5})
+        ]
+        # MOVIEPILOT 标签被移除
+        assert result.qbt.removed_tags == [("deadbeef" * 5, "MOVIEPILOT")]
+        assert result.upload_dests == [
+            "GD-TVShows2:/Inbox/TVShows/Slow Horses (2022) {tmdb-95480}/Season 01"
+        ]
+
+
+# ---------------------------------------------------------------------------
+# 文件列表检查
+# ---------------------------------------------------------------------------
+
+
+class TestFileListChecks:
+    def test_files_not_ready_is_skipped(self, api, run_main):
+        """挂载点上的文件还没就绪:跳过,等下一轮"""
+        setup_tv(
+            api,
+            95480,
+            "Slow Horses",
+            "2022-04-01",
+            [season_entry(1, "2022-04-01", 6)],
+        )
+
+        result = run_main(
+            FakeTorrent("Slow.Horses.S01.2022.1080p.WEB-DL"),
+            files=["E99.mkv"],
+        )
+
+        assert result.exceptions == []
+        assert result.uploads == []
+        assert result.tagged_tags == []
+        assert "跳过 1" in result.tg_texts[0]
+
+    def test_no_torrent_files_notifies(self, api, run_main):
+        """种子文件列表为空:通知"""
+        setup_tv(
+            api,
+            95480,
+            "Slow Horses",
+            "2022-04-01",
+            [season_entry(1, "2022-04-01", 6)],
+        )
+
+        result = run_main(FakeTorrent("Slow.Horses.S01.2022.1080p.WEB-DL", files=[]))
+
+        assert result.exceptions == []
+        assert result.uploads == []
+        assert "找不到种子里的文件" in result.tg_texts[0]
+
+    def test_upload_verification_failure_retries(self, api, run_main):
+        """上传后 rclone ls 校验失败:不打 up_done,等下一轮"""
+        setup_tv(
+            api,
+            95480,
+            "Slow Horses",
+            "2022-04-01",
+            [season_entry(1, "2022-04-01", 6)],
+        )
+
+        class _Empty:
+            returncode = 0
+            stdout = ""
+
+        result = run_main(
+            FakeTorrent("Slow.Horses.S01.2022.1080p.WEB-DL"),
+            subprocess_run=lambda cmd, **kw: _Empty(),
+        )
+
+        assert result.exceptions == []
+        assert result.tagged_tags == []
+        assert "处理失败 1" in result.tg_texts[0]
+        assert "上传后校验失败" in result.tg_texts[0]
+
+    def test_sample_folder_is_purged(self, api, run_main):
+        """目标里有 Sample 目录:purge 掉"""
+        setup_tv(
+            api,
+            95480,
+            "Slow Horses",
+            "2022-04-01",
+            [season_entry(1, "2022-04-01", 6)],
+        )
+        calls = []
+
+        class _WithSample:
+            returncode = 0
+            stdout = "Sample/sample.mkv\nE01.mkv\n"
+
+        class _Ok:
+            returncode = 0
+            stdout = ""
+
+        def _run(cmd, **kwargs):
+            calls.append(list(cmd))
+            return _WithSample() if list(cmd[:2]) == ["rclone", "ls"] else _Ok()
+
+        result = run_main(
+            FakeTorrent("Slow.Horses.S01.2022.1080p.WEB-DL"), subprocess_run=_run
+        )
+
+        assert result.exceptions == []
+        assert any(
+            cmd[:2] == ["rclone", "purge"] and cmd[2].endswith("/Sample")
+            for cmd in calls
+        )
+        assert result.tagged_tags == [["up_done"]]
+
+
+# ---------------------------------------------------------------------------
+# NSFW 小文件过滤
+# ---------------------------------------------------------------------------
+
+
+class TestNsfwSmallFileFilter:
+    def test_small_files_are_deprioritized(self, api, run_main):
+        """NSFW 下载中:把过小的文件优先级设为 0"""
+        big = 10 * 1024**3
+        torrent = FakeTorrent(
+            "Some.NSFW.Movie.2024.1080p.mkv",
+            category="NSFW",
+            progress=0.5,
+            state="downloading",
+            files=[
+                {"name": "movie.mkv", "size": big, "priority": 1, "index": 0},
+                {"name": "sample.mkv", "size": 1024, "priority": 1, "index": 1},
+            ],
+        )
+
+        result = run_main(torrent)
+
+        assert result.exceptions == []
+        assert len(result.qbt.file_priorities) == 1
+        assert result.qbt.file_priorities[0]["file_ids"] == [1]
+        assert result.qbt.file_priorities[0]["priority"] == 0
+
+    def test_filter_runs_once_per_torrent(self, api, run_main):
+        """同一个种子在一轮内只过滤一次(用 hash 去重)"""
+        big = 10 * 1024**3
+        torrent = FakeTorrent(
+            "Some.NSFW.Movie.2024.1080p.mkv",
+            category="NSFW",
+            progress=0.5,
+            state="downloading",
+            files=[
+                {"name": "movie.mkv", "size": big, "priority": 1, "index": 0},
+                {"name": "sample.mkv", "size": 1024, "priority": 1, "index": 1},
+            ],
+        )
+
+        result = run_main([torrent, torrent])
+
+        assert len(result.qbt.file_priorities) == 1

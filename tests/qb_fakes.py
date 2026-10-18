@@ -2,12 +2,18 @@
 
 提供:
 - ``FakeTorrent`` / ``FakeQbt``:qBittorrent 客户端替身
-- ``run_main`` fixture:跑一轮 ``main()``,收集打标 / 上传 / TG / 被吞掉的异常
+- ``make_run_main``:构造一个"跑一轮 main()"的函数,收集打标 / 上传 / TG /
+  media_handle 调用 / 被吞掉的异常
 
 ``main()`` 是长驻循环且内部吞掉所有异常,所以这里:
 - 用 ``_FakeTime.sleep`` 抛 ``StopLoop`` 跳出 ``while True``;
-- 替换 ``logger.exception`` 以捕获被吞掉的异常(否则"用例通过"可能只是循环被打断)。
+- 替换 ``logger.exception`` 以捕获被吞掉的异常(否则"用例通过"可能只是循环被打断);
+- 替换 ``subprocess.run``,不真的调 rclone;
+- 清理 ``main()`` 写在 /tmp 的 ``files_from_*.txt``(生产代码不删这些文件)。
 """
+
+import glob
+import os
 
 import src.qb_rclone_auto_upload as app
 from src.sqlite_cache import SQLiteCache
@@ -18,7 +24,10 @@ class StopLoop(Exception):
 
 
 class FakeTorrent:
-    """qBittorrent torrent 对象的替身"""
+    """qBittorrent torrent 对象的替身
+
+    默认值对应一个"下载完成、可以处理"的普通种子;测试里按需覆盖。
+    """
 
     def __init__(
         self,
@@ -35,9 +44,11 @@ class FakeTorrent:
         self.tags = tags
         self.progress = kwargs.get("progress", 1)
         self.state = kwargs.get("state", "uploading")
+        # 默认是"很久以前就完成",跳过 main() 的 60 秒最小限制
         self.completion_on = completion_on
         self.size = kwargs.get("size", 10**10)
-        self.downloaded = self.size
+        # 默认非 0,避免被当成辅种直接 ignore
+        self.downloaded = kwargs.get("downloaded", self.size)
         self.save_path = kwargs.get("save_path", f"/Media2/Inbox/{category}")
         self.content_path = kwargs.get(
             "content_path", f"/Media2/Inbox/{category}/{name}"
@@ -53,13 +64,15 @@ class FakeTorrent:
 
 
 class FakeQbt:
-    """qBittorrent Client 替身,记录打标 / 删除 / 分类变更"""
+    """qBittorrent Client 替身,记录打标 / 删除 / 分类变更 / 文件优先级"""
 
     def __init__(self, torrents):
         self._torrents = list(torrents)
         self.tagged = []
+        self.removed_tags = []
         self.deleted = []
         self.categories_set = []
+        self.file_priorities = []
         self.app = type("App", (), {"version": "test", "web_api_version": "2"})()
 
     def auth_log_in(self, *args, **kwargs):
@@ -78,6 +91,9 @@ class FakeQbt:
             normalized = list(tags)
         self.tagged.append((torrent_hashes, normalized))
 
+    def torrents_remove_tags(self, tags=None, torrent_hashes=None):
+        self.removed_tags.append((torrent_hashes, tags))
+
     def torrents_delete(self, **kwargs):
         self.deleted.append(kwargs)
 
@@ -86,6 +102,9 @@ class FakeQbt:
 
     def torrents_set_tags(self, *args, **kwargs):
         pass
+
+    def torrents_file_priority(self, **kwargs):
+        self.file_priorities.append(kwargs)
 
 
 class _FakeCompletedProcess:
@@ -118,11 +137,12 @@ class _FakeTime:
 class MainResult:
     """一轮 ``main()`` 的结果"""
 
-    def __init__(self, qbt, uploads, tg_msgs, exceptions):
+    def __init__(self, qbt, uploads, tg_msgs, exceptions, media_handle_calls):
         self.qbt = qbt
         self.uploads = uploads
         self.tg_msgs = tg_msgs
         self.exceptions = exceptions
+        self.media_handle_calls = media_handle_calls
 
     @property
     def tagged_tags(self):
@@ -134,8 +154,22 @@ class MainResult:
         return [upload.get("dest_path") for upload in self.uploads]
 
     @property
+    def upload_srcs(self):
+        return [upload.get("src_path") for upload in self.uploads]
+
+    @property
+    def deleted(self):
+        """被删除的种子(delete_files=True 表示连文件一起删)"""
+        return self.qbt.deleted
+
+    @property
     def tg_texts(self):
         return [msg.get("text", "") for msg in self.tg_msgs]
+
+    @property
+    def handled_srcs(self):
+        """传给 media_handle 的源路径"""
+        return [call["path"] for call in self.media_handle_calls]
 
 
 def make_run_main(monkeypatch, tmp_path):
@@ -147,9 +181,29 @@ def make_run_main(monkeypatch, tmp_path):
         result = run_main([FakeTorrent("Fargo.S02.2020.1080p.WEB-DL")])
         assert result.tagged_tags == [["T60622", "S02", "need_confirm"]]
         assert result.uploads == []
+
+    参数:
+        torrents: 一个 FakeTorrent 或它们的列表
+        files: ``get_file_list`` 返回的文件列表(默认 3 个 E0x.mkv)
+        records: 预先写入 MEDIA_INFO_CACHE 的记录 ``{key: {...}}``
+        now: 假时钟的当前时间(用于测试 60 秒最小限制)
+        rclone_always_upload: 覆盖模块里的同名开关
+        media_handle_error: 让 ``media_handle`` 抛出的异常
+        rclone_error: 让 ``auto_rclone`` 抛出的异常
+        subprocess_run: 覆盖 ``subprocess.run``(用于测试 rclone ls / purge)
     """
 
-    def _run(torrents, *, files=None, rclone_always_upload=False):
+    def _run(
+        torrents,
+        *,
+        files=None,
+        records=None,
+        now=1_000_000.0,
+        rclone_always_upload=False,
+        media_handle_error=None,
+        rclone_error=None,
+        subprocess_run=None,
+    ):
         if isinstance(torrents, FakeTorrent):
             torrents = [torrents]
 
@@ -157,11 +211,22 @@ def make_run_main(monkeypatch, tmp_path):
         uploads = []
         tg_msgs = []
         exceptions = []
+        media_handle_calls = []
+
+        def _auto_rclone(**kwargs):
+            if rclone_error is not None:
+                raise rclone_error
+            uploads.append(kwargs)
+
+        def _media_handle(path, **kwargs):
+            if media_handle_error is not None:
+                raise media_handle_error
+            media_handle_calls.append({"path": path, **kwargs})
 
         monkeypatch.setattr(app.qbittorrentapi, "Client", lambda **kwargs: qbt)
-        monkeypatch.setattr(app, "auto_rclone", lambda **kwargs: uploads.append(kwargs))
+        monkeypatch.setattr(app, "auto_rclone", _auto_rclone)
         monkeypatch.setattr(app, "send_tg_msg", lambda **kwargs: tg_msgs.append(kwargs))
-        monkeypatch.setattr(app, "media_handle", lambda *a, **k: None)
+        monkeypatch.setattr(app, "media_handle", _media_handle)
         monkeypatch.setattr(app, "handle_local_media", lambda *a, **k: None)
         monkeypatch.setattr(app, "remove_empty_folder", lambda *a, **k: None)
         monkeypatch.setattr(
@@ -170,27 +235,40 @@ def make_run_main(monkeypatch, tmp_path):
             lambda path: (True, files or ["E01.mkv", "E02.mkv", "E03.mkv"]),
         )
         # 每个测试独立的记录缓存,避免用例间互相污染
-        monkeypatch.setattr(
-            app,
-            "MEDIA_INFO_CACHE",
-            SQLiteCache(tmp_path / "media_info.sqlite3", table_name="media_info"),
-        )
+        cache = SQLiteCache(tmp_path / "media_info.sqlite3", table_name="media_info")
+        if records:
+            cache.update(records)
+        monkeypatch.setattr(app, "MEDIA_INFO_CACHE", cache)
+        # to_handle_media.json 也按 DATA_DIR 落盘,必须一起隔离,
+        # 否则上一个测试留下的待重试记录会被下一轮 main() 重新处理
+        monkeypatch.setattr(app, "DATA_DIR", str(tmp_path))
         monkeypatch.setattr(app, "REMOVE_EMPTY_FOLDER", False)
         monkeypatch.setattr(app, "HANDLE_LOCAL_MEDIA", False)
         monkeypatch.setattr(app, "RCLONE_ALWAYS_UPLOAD", rclone_always_upload)
         # 上传后的 rclone ls 校验:不真的调 rclone
-        monkeypatch.setattr(app.subprocess, "run", _fake_subprocess_run)
+        monkeypatch.setattr(
+            app.subprocess, "run", subprocess_run or _fake_subprocess_run
+        )
         # main() 内部会吞掉异常,这里捕获以便断言"没有发生意外异常"
         monkeypatch.setattr(
             app.logger, "exception", lambda *a, **k: exceptions.append(a)
         )
-        monkeypatch.setattr(app, "time", _FakeTime())
+        monkeypatch.setattr(app, "time", _FakeTime(now))
 
+        # main() 会把待上传文件列表写到 /tmp/files_from_<uuid>.txt 且不删,
+        # 测试里跑完清理掉,避免每次跑测试都往 /tmp 里堆文件
+        litter_before = set(glob.glob("/tmp/files_from_*.txt"))
         try:
             app.main()
         except StopLoop:
             pass
+        finally:
+            for path in set(glob.glob("/tmp/files_from_*.txt")) - litter_before:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
 
-        return MainResult(qbt, uploads, tg_msgs, exceptions)
+        return MainResult(qbt, uploads, tg_msgs, exceptions, media_handle_calls)
 
     return _run
