@@ -432,9 +432,15 @@ class TestNoQueryCategories:
         assert result.upload_dests == ["GD-Music:/Music/Some.Album.2024.LeagueCD.mkv"]
         # 拆不出歌手,所以 dst 不带歌手子目录
         assert result.media_handle_calls[0]["dst_path"] == "/Media/Music"
-        # 但必须通知,不能静默
-        assert "处理失败 1" in result.tg_texts[0]
-        assert "拆不出歌手/专辑" in result.tg_texts[0]
+        # 但必须通知,不能静默。归类到"提醒"而不是"处理失败" —— 上传是成功的,
+        # 报成"处理失败"会和同一条消息里的"已入库"自相矛盾
+        text = result.tg_texts[0]
+        assert "提醒 1" in text
+        assert "处理失败" not in text
+        assert "拆不出歌手/专辑" in text
+        # 它确实同时出现在"提醒"和"已入库"下:两处说的不是同一件事
+        assert "已入库 1" in text
+        assert text.count("Some.Album.2024.LeagueCD.mkv") == 2
 
     def test_music_bracket_without_dash_uses_whole_name(self, api, run_main):
         """``[SingerAlbum]`` 里也没有 "-":同样按整名入库并通知"""

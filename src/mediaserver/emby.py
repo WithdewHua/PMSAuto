@@ -288,5 +288,5 @@ if __name__ == "__main__":
     # e.create_strm_file_for_existed_items(filter=["TV Shows"])
     # e.get_items(4)
     e.delete_item(
-        ["4"], parent_id=True, item_types="Folder,Movie", max_retry=3, dry_run=True
+        ["4"], parent_id=True, item_types="Folder,Movie", max_retry=3, dry_run=False
     )

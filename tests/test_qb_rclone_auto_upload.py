@@ -89,12 +89,20 @@ class TestRoundNotifier:
         notifier.add("failed", "B", "")
         notifier.add("confirm", "A", "")
         notifier.add("skipped", "C", "")
+        notifier.add("notice", "F", "")
         notifier.flush()
 
         text = sent[0]["text"]
         positions = [
             text.index(title)
-            for title in ["待人工确认", "处理失败", "跳过", "已入库", "其他"]
+            for title in [
+                "待人工确认",
+                "处理失败",
+                "提醒",
+                "跳过",
+                "已入库",
+                "其他",
+            ]
         ]
         assert positions == sorted(positions)
 

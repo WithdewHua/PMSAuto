@@ -241,9 +241,14 @@ def skip_nsfw_small_files(qbt_client, torrent):
 
 
 # 通知分类:(键, 汇总消息里的标题)。列表顺序即显示顺序
+#
+# failed 与 notice 的区别:
+#   failed = 种子没上传成功(需要重试或人工修正)
+#   notice = 种子已成功上传,但某个附属步骤没做成(需要人工留意)
 NOTIFY_CATEGORIES = (
     ("confirm", "待人工确认"),
     ("failed", "处理失败"),
+    ("notice", "提醒"),
     ("skipped", "跳过"),
     ("done", "已入库"),
     ("info", "其他"),
@@ -604,7 +609,7 @@ def upload_to_gdrive(
                     f"Deleting sample folder in {google_drive_save_path} failed"
                 )
                 notifier.add(
-                    "failed",
+                    "notice",
                     google_drive_save_path,
                     "删除 Sample 目录失败",
                 )
@@ -1320,7 +1325,7 @@ def main(src_dir=""):
                                                 f"{torrent.name}, saving it as a whole"
                                             )
                                             notifier.add(
-                                                "failed",
+                                                "notice",
                                                 torrent.name,
                                                 '音乐种子名里没有 "-",拆不出歌手/专辑,已按整名入库',
                                             )
