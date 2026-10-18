@@ -9,6 +9,7 @@ import subprocess
 import time
 import traceback
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import date
 
 import anitopy
@@ -82,6 +83,28 @@ EPISODE_REGEX = r"[ep](\d{2,4})(?!\d)"
 TORRENT_YEAR_REGEX = re.compile(r"(?:^|[\.\s\[\(])((?:19|20)\d{2})(?=[\.\s\]\)]|$)")
 # 季数/集数与 tmdb 不一致时打上的标签,人工确认后手动移除
 NEED_CONFIRM_TAG = "need_confirm"
+
+
+@dataclass
+class ParsedTorrentName:
+    """``parse_torrent_name`` 的解析结果
+
+    ``year_known`` 表示"种子名里解析出了年份",main() 用它决定要不要按年份
+    过滤 TMDB 查询结果(没有年份时拿默认年份去过滤只会把正确结果滤掉)。
+    """
+
+    name: str
+    year: object
+    season: object
+    year_known: bool
+    is_movie: bool
+    is_nc17: bool
+    is_anime: bool
+    is_documentary: bool
+    is_variety: bool
+    query_flag: bool
+    year_mismatch: bool
+    media_info_match_key: str
 
 
 def get_year_from_torrent_name(name: str) -> str:
@@ -284,6 +307,101 @@ class RoundNotifier:
         send_tg_msg(chat_id=TG_CHAT_ID, text=text, parse_mode="html")
 
 
+def parse_torrent_name(torrent, category, tags):
+    """解析种子名,得到查询 TMDB 所需的标题/年份/季数等信息
+
+    从 main() 里搬出来的(原来嵌在 1061 行的 main 中,缩进 24 层)。这里只做
+    纯解析,不碰网络也不碰缓存,便于单独测试。
+
+    返回 ``ParsedTorrentName``。注意 ``name`` 会参与 ``media_info_match_key``
+    的拼接,解析规则不能随便改 —— 改了会让已有缓存记录全部失配。
+    """
+    # init flags
+    is_movie = bool(re.search(r"Movies|Concerts", category))
+    is_nc17 = bool(re.search(r"NC17-Movies", category))
+    query_flag = not re.search(r"NSFW|Music|Hentai", category)
+    is_anime = bool(re.search(r"Anime", category))
+    is_documentary, is_variety = False, False
+    # tmdb_id 是否来自"仅按标题"的兜底匹配(年份对不上/无年份)
+    year_mismatch = False
+    # 种子名里是否解析出了年份(没有年份时不做年份过滤)
+    year_known = True
+    if "no_query" in tags:
+        query_flag = False
+
+    # get media info from torrent name
+    if re.search(r"Anime", category):
+        parse_rslt = anitopy.parse(torrent.name)
+        name = parse_rslt.get("anime_title")
+        # anitopy 只在年份带方括号时才给 anime_year,点分隔的种子名
+        # 拿不到;不兜底的话 year 会退化成今天,多季剧集就无法按
+        # 季播出年份匹配(实测 Black Butler S04 2024 / Uzaki S02 2022)
+        parsed_year = parse_rslt.get("anime_year") or get_year_from_torrent_name(
+            torrent.name
+        )
+        year = parsed_year or date.today().year
+        # 没有年份信息时不拿默认年份去过滤
+        year_known = bool(parsed_year)
+        season = parse_rslt.get("anime_season")
+        release_group = parse_rslt.get("release_group")
+    else:
+        torrent_name_match = re.search(
+            r"^((.+?)[\s\.](\d{4})[\.\s])(?!\d{4}[\s\.])",
+            torrent.name,
+        )
+        # not matched
+        if not torrent_name_match:
+            year = ""
+            # 种子名里没有年份信息:后面不做年份过滤,直接按标题查
+            year_known = False
+            try:
+                name = re.search(r"^(.+?)[\s\.](\d{3,4}[Pp])", torrent.name).group(1)
+            except Exception:
+                name = torrent.name
+        # matched year in torrent name
+        else:
+            name = " ".join(
+                re.sub(
+                    r"[\.\s][sS]\d{1,2}[\.\s]?$",
+                    " ",
+                    torrent_name_match.group(2),
+                )
+                # 注意:这里不能把尾随空格去掉。name 会参与
+                # media_info_match_key 的拼接,改变解析结果会让
+                # 已有缓存记录全部失配。尾随空格在查询 tmdb 时
+                # 由 tmdb.py 统一 strip 处理。
+                .strip(".")
+                .split(".")
+            )
+            year = torrent_name_match.group(3)
+        season_match = re.search(r"[\.\s]S(\d{2})[\s\.Ee]", torrent.name)
+        season = season_match.group(1) if season_match else ""
+        release_group = torrent.name.split("-")[-1]
+    # media info cache key
+    media_info_match_key = f"{category}_{name}"
+    if year:
+        media_info_match_key += f"_{year}"
+    if season:
+        media_info_match_key += f"_S{season}"
+    if not is_movie and release_group:
+        media_info_match_key += f"_{release_group}"
+    logger.debug(f"{media_info_match_key=}")
+    return ParsedTorrentName(
+        name=name,
+        year=year,
+        season=season,
+        year_known=year_known,
+        is_movie=is_movie,
+        is_nc17=is_nc17,
+        is_anime=is_anime,
+        is_documentary=is_documentary,
+        is_variety=is_variety,
+        query_flag=query_flag,
+        year_mismatch=year_mismatch,
+        media_info_match_key=media_info_match_key,
+    )
+
+
 def main(src_dir=""):
     # instantiate a Client using the appropriate WebUI configuration
     qbt_client = qbittorrentapi.Client(
@@ -405,83 +523,22 @@ def main(src_dir=""):
                                 )
                             continue
 
-                        # init flags
-                        is_movie = bool(re.search(r"Movies|Concerts", category))
-                        is_nc17 = bool(re.search(r"NC17-Movies", category))
-                        query_flag = not re.search(r"NSFW|Music|Hentai", category)
-                        is_anime = bool(re.search(r"Anime", category))
-                        is_documentary, is_variety = False, False
-                        # tmdb_id 是否来自"仅按标题"的兜底匹配(年份对不上/无年份)
-                        year_mismatch = False
-                        # 种子名里是否解析出了年份(没有年份时不做年份过滤)
-                        year_known = True
-                        if "no_query" in tags:
-                            query_flag = False
-
+                        # 解析种子名(标题/年份/季数/分类标志)
+                        parsed = parse_torrent_name(torrent, category, tags)
+                        name = parsed.name
+                        year = parsed.year
+                        season = parsed.season
+                        year_known = parsed.year_known
+                        is_movie = parsed.is_movie
+                        is_nc17 = parsed.is_nc17
+                        is_anime = parsed.is_anime
+                        is_documentary = parsed.is_documentary
+                        is_variety = parsed.is_variety
+                        query_flag = parsed.query_flag
+                        year_mismatch = parsed.year_mismatch
+                        media_info_match_key = parsed.media_info_match_key
                         # get media info cache
                         media_info = MEDIA_INFO_CACHE
-
-                        # get media info from torrent name
-                        if re.search(r"Anime", category):
-                            parse_rslt = anitopy.parse(torrent.name)
-                            name = parse_rslt.get("anime_title")
-                            # anitopy 只在年份带方括号时才给 anime_year,点分隔的种子名
-                            # 拿不到;不兜底的话 year 会退化成今天,多季剧集就无法按
-                            # 季播出年份匹配(实测 Black Butler S04 2024 / Uzaki S02 2022)
-                            parsed_year = parse_rslt.get(
-                                "anime_year"
-                            ) or get_year_from_torrent_name(torrent.name)
-                            year = parsed_year or date.today().year
-                            # 没有年份信息时不拿默认年份去过滤
-                            year_known = bool(parsed_year)
-                            season = parse_rslt.get("anime_season")
-                            release_group = parse_rslt.get("release_group")
-                        else:
-                            torrent_name_match = re.search(
-                                r"^((.+?)[\s\.](\d{4})[\.\s])(?!\d{4}[\s\.])",
-                                torrent.name,
-                            )
-                            # not matched
-                            if not torrent_name_match:
-                                year = ""
-                                # 种子名里没有年份信息:后面不做年份过滤,直接按标题查
-                                year_known = False
-                                try:
-                                    name = re.search(
-                                        r"^(.+?)[\s\.](\d{3,4}[Pp])", torrent.name
-                                    ).group(1)
-                                except Exception:
-                                    name = torrent.name
-                            # matched year in torrent name
-                            else:
-                                name = " ".join(
-                                    re.sub(
-                                        r"[\.\s][sS]\d{1,2}[\.\s]?$",
-                                        " ",
-                                        torrent_name_match.group(2),
-                                    )
-                                    # 注意:这里不能把尾随空格去掉。name 会参与
-                                    # media_info_match_key 的拼接,改变解析结果会让
-                                    # 已有缓存记录全部失配。尾随空格在查询 tmdb 时
-                                    # 由 tmdb.py 统一 strip 处理。
-                                    .strip(".")
-                                    .split(".")
-                                )
-                                year = torrent_name_match.group(3)
-                            season_match = re.search(
-                                r"[\.\s]S(\d{2})[\s\.Ee]", torrent.name
-                            )
-                            season = season_match.group(1) if season_match else ""
-                            release_group = torrent.name.split("-")[-1]
-                        # media info cache key
-                        media_info_match_key = f"{category}_{name}"
-                        if year:
-                            media_info_match_key += f"_{year}"
-                        if season:
-                            media_info_match_key += f"_S{season}"
-                        if not is_movie and release_group:
-                            media_info_match_key += f"_{release_group}"
-                        logger.debug(f"{media_info_match_key=}")
 
                         # 跳过上传 tag 会写入 cache，让后续相同 media info key 的种子也跳过。
                         media_info_rslt = media_info.get(media_info_match_key, {})
@@ -686,13 +743,12 @@ def main(src_dir=""):
 
                                     # anime 种子名比较特殊,进行特殊处理
                                     if "Anime" in category:
-                                        parse_rslt = anitopy.parse(torrent.name)
                                         # 种子名中的年份,通常为该季的播出年份
                                         # 种子名中没有年份时不用按季校验,避免用默认年份误匹配
                                         season_year = ""
                                         # S00(特别篇)/S01 的年份不需要推算,只有多季剧集才需要
                                         if not year_tag and season and int(season) > 1:
-                                            if parsed_year:
+                                            if year_known:
                                                 season_year = year
                                             year = int(year) - int(season) + 1
                                         if not local_record:
@@ -717,7 +773,7 @@ def main(src_dir=""):
                                     # 一般种子
                                     else:
                                         # 匹配到年份
-                                        if torrent_name_match:
+                                        if year_known:
                                             # 种子名中的年份,通常为该季的播出年份
                                             # S00(特别篇)/S01 的年份不需要推算,只有多季剧集才需要
                                             season_year = ""
