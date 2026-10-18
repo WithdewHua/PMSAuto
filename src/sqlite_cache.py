@@ -1,6 +1,7 @@
 import json
 import pickle
 import sqlite3
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -93,12 +94,18 @@ class SQLiteCache:
             )
             conn.commit()
 
-    def get(self, key, default=None):
+    def get(self, key, default=None, max_age=None):
+        """Get cache by key
+
+        max_age 为最大缓存时间(秒),超过该时间视为未命中;None 表示永不过期
+        """
         with self._connect() as conn:
             row = conn.execute(
-                f"SELECT value FROM {self.table_name} WHERE key = ?", (key,)
+                f"SELECT value, updated_at FROM {self.table_name} WHERE key = ?", (key,)
             ).fetchone()
         if row is None:
+            return default
+        if max_age is not None and time.time() - (row[1] or 0) > max_age:
             return default
         return json.loads(row[0])
 
