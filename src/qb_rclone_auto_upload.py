@@ -129,8 +129,17 @@ def check_tv_season_mismatch(tmdb, tmdb_id, season, torrent, is_anime=False) -> 
         return ""
 
     episode_count = seasons_info[season_key].get("episode_count") or 0
+    if not episode_count:
+        # 占位季(已公布但 TMDB 还没填数据,如 air_date 为空/episode_count=0):
+        # 集数无从校验,不报不一致,只记日志便于事后追溯
+        logger.info(
+            f"Season {season} of {tmdb_id} has no episode data yet "
+            f"(placeholder season), skip episode count check"
+        )
+        return ""
+
     max_episode = get_max_episode_number(torrent, is_anime)
-    if episode_count and max_episode > episode_count:
+    if max_episode > episode_count:
         return (
             f"max episode {max_episode} exceeds tmdb season {season} "
             f"episode count {episode_count}"
@@ -301,6 +310,8 @@ def main(src_dir=""):
                         query_flag = not re.search(r"NSFW|Music|Hentai", category)
                         is_anime = bool(re.search(r"Anime", category))
                         is_documentary, is_variety = False, False
+                        # tmdb_id 是否来自"仅按标题"的兜底匹配(年份对不上)
+                        year_mismatch = False
                         if "no_query" in tags:
                             query_flag = False
 
@@ -584,6 +595,9 @@ def main(src_dir=""):
                                             )
                                             tmdb_name = tmdb_info.get("tmdb_name")
                                             tmdb_id = tmdb_info.get("tmdb_id")
+                                            year_mismatch = tmdb_info.get(
+                                                "year_mismatch"
+                                            )
                                         save_name = (
                                             torrent.name if not tmdb_name else tmdb_name
                                         )
@@ -644,6 +658,9 @@ def main(src_dir=""):
                                                         tmdb_id = tmdb_info.get(
                                                             "tmdb_id"
                                                         )
+                                                        year_mismatch = tmdb_info.get(
+                                                            "year_mismatch"
+                                                        )
                                                         is_anime = tmdb_info.get(
                                                             "is_anime"
                                                         )
@@ -689,6 +706,9 @@ def main(src_dir=""):
                                                         "tmdb_name"
                                                     )
                                                     tmdb_id = tmdb_info.get("tmdb_id")
+                                                    year_mismatch = tmdb_info.get(
+                                                        "year_mismatch"
+                                                    )
                                                     is_anime = tmdb_info.get("is_anime")
                                                     is_documentary = tmdb_info.get(
                                                         "is_documentary"
@@ -703,6 +723,36 @@ def main(src_dir=""):
                                                         else tmdb_name
                                                     )
 
+                                # tmdb_id 来自"仅按标题"的兜底匹配(年份对不上):可能是
+                                # 错误的剧集,因此即使季数/集数校验通过也必须人工确认,
+                                # 绝不能据此自动上传到可能错误的目录
+                                if query_flag and year_mismatch and tmdb_id and season:
+                                    confirm_tags = [
+                                        f"T{tmdb_id}",
+                                        f"S{str(season).zfill(2)}",
+                                        NEED_CONFIRM_TAG,
+                                    ]
+                                    logger.warning(
+                                        f"{torrent.name}: tmdb_id {tmdb_id} matched by "
+                                        f"title only (year mismatch), tagging "
+                                        f"{', '.join(confirm_tags)} and waiting for "
+                                        f"manual confirmation"
+                                    )
+                                    qbt_client.torrents_add_tags(
+                                        tags=confirm_tags,
+                                        torrent_hashes=torrent.hash,
+                                    )
+                                    send_tg_msg(
+                                        chat_id=TG_CHAT_ID,
+                                        text=(
+                                            f"`{torrent.name}` 无法按年份匹配到 TMDB 剧集\n"
+                                            f"仅按标题匹配到 `{tmdb_name}` (tmdb-{tmdb_id}),"
+                                            f"可能不是同一部剧\n"
+                                            f"已打上 `{', '.join(confirm_tags)}` 标签,"
+                                            f"确认后请移除 `{NEED_CONFIRM_TAG}`"
+                                        ),
+                                    )
+                                    continue
                                 # stop if rename fail
                                 if (
                                     query_flag

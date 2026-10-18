@@ -242,6 +242,36 @@ class TMDB:
         )
         return ""
 
+    def get_tv_id_by_title_only(self, query_title: str) -> str:
+        """仅按标题搜索(不带年份),只在结果唯一时返回 tmdb_id
+
+        用于年份校验失败后的兜底:此时年份对不上,可能是种子季数标错、也可能是
+        TMDB 数据异常,两种都该人工确认。只有标题唯一时结果才有参考价值;
+        结果不唯一时返回空字符串,由调用方走原有的失败分支。
+        """
+        query_title = str(query_title).strip()
+        try:
+            res = self.tmdb_search.tv_shows({"query": query_title})
+        except Exception as e:
+            logger.exception(e)
+            return ""
+
+        if not res:
+            logger.info(f"No result for {query_title} (title only)")
+            return ""
+        if len(res) != 1:
+            logger.info(
+                f"{len(res)} candidates for {query_title} (title only), "
+                f"not unique, skip fallback"
+            )
+            return ""
+
+        tmdb_id = str(res[0].id)
+        logger.info(
+            f"Got tmdb_id for {query_title} by title only (year not verified): {tmdb_id}"
+        )
+        return tmdb_id
+
     def search_tmdb_id(
         self, query_title: str, query_year: int, year_deviation: int = 0
     ) -> str:
@@ -254,18 +284,18 @@ class TMDB:
 
         tmdb_id = ""
         retry = 0
+        year_param = "year" if self.is_movie else "first_air_date_year"
         while retry < 3:
             try:
                 while year_deviation >= 0:
-                    res = (
-                        search_func({"query": query_title, "year": query_year})
-                        if self.is_movie
-                        else search_func(
-                            {"query": query_title, "first_air_date_year": query_year}
-                        )
-                    )
+                    res = search_func({"query": query_title, year_param: query_year})
                     if not res:
-                        logger.info(f"No result for {query_title}, exit")
+                        # 注意:这里只说明「带该年份过滤后无结果」,
+                        # 不代表标题搜不到(标题可能搜到但年份对不上)
+                        logger.info(
+                            f"No result for {query_title} with "
+                            f"{year_param}={query_year}, exit"
+                        )
                         year_deviation -= 1
                         if year_deviation > 0:
                             query_year -= 1
@@ -314,24 +344,31 @@ class TMDB:
         )
 
         tmdb_id = ""
+        year_mismatch = False
         # 多季剧集:先不带年份搜索,再按对应季数的播出年份校验
         # (第 1 季的推算年份就是种子名中的年份,不需要额外校验)
-        if not self.is_movie and season and season_year:
-            season_num = to_int(season)
-            season_year_int = to_int(season_year)
-            if season_num > 1 and season_year_int:
-                tmdb_id = self.get_tv_id_by_season(
-                    query_title, season_num, season_year_int
-                )
+        check_by_season = (
+            not self.is_movie and to_int(season) > 1 and to_int(season_year) > 0
+        )
+        if check_by_season:
+            tmdb_id = self.get_tv_id_by_season(
+                query_title, to_int(season), to_int(season_year)
+            )
         # 未匹配到,再按(推算的)首播年份搜索
         if not tmdb_id:
             tmdb_id = self.search_tmdb_id(query_title, query_year, year_deviation)
+        # 年份对不上时的兜底:仅按标题匹配,且只在标题唯一时采用。
+        # 这样拿到的 tmdb_id 可能是错误的剧集,因此标记 year_mismatch 交给调用方
+        # 强制人工确认,绝不能据此自动上传到可能错误的目录。
+        if not tmdb_id and check_by_season:
+            tmdb_id = self.get_tv_id_by_title_only(query_title)
+            year_mismatch = bool(tmdb_id)
 
         if not tmdb_id:
             logger.error(f"Failed to get tmdb_id for {query_title}")
             return {}
         tmdb_info = self.get_info_from_tmdb_by_id(tmdb_id)
-        tmdb_info.update({"tmdb_id": tmdb_id})
+        tmdb_info.update({"tmdb_id": tmdb_id, "year_mismatch": year_mismatch})
 
         return tmdb_info
 
