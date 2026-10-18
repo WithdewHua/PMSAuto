@@ -24,12 +24,19 @@
 
 ```
 tests/
-  conftest.py                     fixture: api / tmdb / movie_tmdb / cache / module / run_main
-  tmdb_fakes.py                   tmdbv3api 替身 + TMDB 响应构造助手
-  qb_fakes.py                     qBittorrent/torrent 替身 + 跑一轮 main() 的 harness
-  test_tmdb.py                    src/tmdb.py 的用例
-  test_qb_rclone_auto_upload.py   src/qb_rclone_auto_upload.py 的用例
+  conftest.py                          fixture: api / tmdb / movie_tmdb / cache / module / run_main
+  tmdb_fakes.py                        tmdbv3api 替身 + TMDB 响应构造助手
+  qb_fakes.py                          qBittorrent/torrent 替身 + 跑一轮 main() 的 harness
+  test_tmdb.py                         src/tmdb.py 的用例
+  test_qb_rclone_auto_upload.py        src/qb_rclone_auto_upload.py 的用例
+  test_qb_main_flow.py                 main() 的完整流程用例(重构时的安全网)
+  test_parse_torrent_name.py           parse_torrent_name 的用例
+  test_select_library_and_configs.py   select_library_and_configs 的用例
 ```
+
+从 `main()` 里抽出来的纯函数（`parse_torrent_name` / `select_library_and_configs` /
+`query_tmdb_by_name` / `upload_to_gdrive`）都有直接单测：改这些函数时先跑对应文件，
+比跑整个 `main()` 快得多。
 
 运行：
 
@@ -51,6 +58,11 @@ def test_xxx(api, run_main):
 它替换了 qBittorrent 客户端、rclone、TG、`time.sleep`（跳出 `while True`），
 并捕获 `main()` 内部吞掉的异常（断言 `result.exceptions == []`，否则"用例通过"
 可能只是循环被打断了）。
+
+它还会隔离 `DATA_DIR`（`to_handle_media.json` 落盘在那里，不隔离会让上一个测试
+留下的待重试记录被下一轮 `main()` 重新处理）并清理 `main()` 写在 `/tmp` 的
+`files_from_*.txt`。可选参数见 `qb_fakes.make_run_main` 的 docstring
+（`records` / `src_dir` / `files` / `isfile` / `get_file_list` / `rclone_error` 等）。
 
 ### 写测试时的硬性要求
 
