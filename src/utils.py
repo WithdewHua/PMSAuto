@@ -26,6 +26,14 @@ def dump_json(obj, path):
         json.dump(obj, f, ensure_ascii=False, indent=4, separators=(",", ": "))
 
 
+def to_int(value, default=0) -> int:
+    """把年份/季数/集数等转换成 int,无法转换时返回 default"""
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+
+
 # BOT
 TG_BOT_MSG = f"https://api.telegram.org/bot{TG_API_KEY}/sendMessage"
 # TG_BOT_PIC = f'https://api.telegram.org/bot{API_KEY}/sendPhoto'

@@ -9,8 +9,9 @@ from src.http_session import get_http_session
 from src.log import logger
 from src.settings import DATA_DIR, LOG_LEVEL, TMDB_API_KEY
 from src.sqlite_cache import SQLiteCache
-from src.utils import is_filename_length_gt_255
+from src.utils import is_filename_length_gt_255, to_int
 from tmdbv3api import TV, Movie, Search, TMDb
+from tmdbv3api.exceptions import TMDbException
 
 DATA_PATH = Path(DATA_DIR)
 
@@ -23,6 +24,12 @@ class TMDB:
         legacy_pickle_paths=[DATA_PATH / "tmdb_info.cache"],
     )
     missing_date_clear_after_seconds = 6 * 60 * 60
+    # 按季校验 tmdb 结果时允许的播出年份偏差(季跨年播出)
+    season_year_tolerance = 1
+    # 不带年份搜索时最多校验的候选剧集数量,避免产生过多 tmdb 请求
+    season_check_max_candidates = 10
+    # 季信息的缓存时间(秒)。剧集播出中集数会持续增加,数据滞后时不能一直用旧值
+    season_info_cache_seconds = 6 * 60 * 60
 
     _instances = {}
     _instance_lock = threading.Lock()
@@ -135,20 +142,113 @@ class TMDB:
         else:
             logger.info(f"No cache found for {key}")
 
-    def get_info_from_tmdb(self, query_dict: dict, year_deviation: int = 0) -> tuple:
-        """Get TV/Movie name from tmdb"""
+    def get_tv_seasons_info(self, tmdb_id: str) -> dict:
+        """获取电视剧各季信息,返回 {季数: {"year": 播出年份, "episode_count": 集数}} 映射
 
+        结果带过期时间:剧集播出中集数会变化,过期后重新获取,避免一直用滞后的集数。
+        """
+        key = f"seasons_info_{tmdb_id}"
+        cached = self.cache_store.get(key, max_age=self.season_info_cache_seconds)
+        if cached is not None:
+            logger.debug(f"Cache hit for {key}")
+            return cached
+
+        # 缓存已过期:tmdbv3api 内部按 url 缓存了请求结果,需要清掉才能拿到最新数据
+        if self.cache_store.contains(key):
+            self.tmdb.cache_clear()
+
+        seasons = {}
+        try:
+            details = self.tmdb_media.details(tmdb_id, append_to_response="")
+            for season in details.get("seasons") or []:
+                season_number = season.get("season_number")
+                if season_number is None:
+                    continue
+                seasons[str(to_int(season_number))] = {
+                    "year": to_int((season.get("air_date") or "").split("-")[0]),
+                    "episode_count": to_int(season.get("episode_count")),
+                }
+        except TMDbException as e:
+            # 剧集不存在等情况,缓存空结果避免重复请求
+            logger.info(f"No seasons found for {tmdb_id}: {e}")
+            self.cache_store.set(key, seasons)
+            return seasons
+        except Exception as e:
+            # 网络异常等不写入缓存,避免污染缓存
+            logger.warning(f"Failed to get seasons of {tmdb_id}: {e}")
+            return seasons
+
+        self.cache_store.set(key, seasons)
+        return seasons
+
+    def get_tv_season_air_year(self, tmdb_id: str, season_num: int) -> str:
+        """获取指定季的播出年份,无该季或查询失败时返回空字符串"""
+        season = self.get_tv_seasons_info(tmdb_id).get(str(to_int(season_num))) or {}
+        return str(season.get("year") or "")
+
+    def get_tv_id_by_season(
+        self, query_title: str, season_num: int, season_year: int
+    ) -> str:
+        """不带年份搜索电视剧,再用对应季数的播出年份校验,返回匹配的 tmdb_id
+
+        种子名中的年份通常是该季的播出年份,但部分种子用的是剧集首播年份,
+        因此两种口径都接受。
+        """
+        try:
+            res = self.tmdb_search.tv_shows({"query": query_title})
+        except Exception as e:
+            logger.exception(e)
+            return ""
+        if not res:
+            logger.info(f"No result for {query_title} (search without year)")
+            return ""
+
+        checked = 0
+        for rslt in res:
+            title = rslt.get("name")
+            original_title = rslt.get("original_name")
+            logger.debug(f"{rslt=}")
+            if query_title not in [title, original_title] and len(res) != 1:
+                continue
+            if checked >= self.season_check_max_candidates:
+                logger.warning(
+                    f"Too many candidates for {query_title}, stop checking season air year"
+                )
+                break
+            checked += 1
+
+            # 种子名中的年份就是该季的播出年份
+            air_year = to_int(self.get_tv_season_air_year(rslt.id, season_num))
+            if air_year and abs(air_year - season_year) <= self.season_year_tolerance:
+                logger.info(
+                    f"Got tmdb_id for {query_title} by season {season_num} air year "
+                    f"{air_year}: {rslt.id}"
+                )
+                return str(rslt.id)
+
+            # 部分种子名中的年份是剧集首播年份
+            first_air_year = to_int((rslt.get("first_air_date") or "").split("-")[0])
+            if first_air_year and first_air_year == season_year:
+                logger.info(
+                    f"Got tmdb_id for {query_title} by first air year "
+                    f"{first_air_year}: {rslt.id}"
+                )
+                return str(rslt.id)
+
+        logger.info(
+            f"No season {season_num} air year match for {query_title} ({season_year})"
+        )
+        return ""
+
+    def search_tmdb_id(
+        self, query_title: str, query_year: int, year_deviation: int = 0
+    ) -> str:
+        """按标题(可带年份)搜索,返回 tmdb_id,查询失败时返回空字符串"""
         search_func = (
             self.tmdb_search.movies if self.is_movie else self.tmdb_search.tv_shows
         )
 
-        query_title = query_dict["query"]
-        query_year = (
-            query_dict.get("year", datetime.date.today().year)
-            if self.is_movie
-            else query_dict.get("first_air_date_year", datetime.date.today().year)
-        )
-        tmdb_id = None
+        tmdb_id = ""
         retry = 0
         while retry < 3:
             try:
@@ -186,7 +286,44 @@ class TMDB:
                 logger.exception(e)
                 retry += 1
                 continue
-        if tmdb_id is None:
+
+        return tmdb_id
+
+    def get_info_from_tmdb(
+        self,
+        query_dict: dict,
+        year_deviation: int = 0,
+        season: str = "",
+        season_year: str = "",
+    ) -> dict:
+        """Get TV/Movie name from tmdb
+
+        season/season_year 仅用于电视剧:season 为季数,season_year 为种子名中的年份
+        (通常就是该季的播出年份)。多季剧集各季播出年份可能相差很大,用首播年份推算
+        会查不到结果,因此先用不带年份的搜索,再用对应季数的播出年份校验。
+        """
+        query_title = query_dict["query"]
+        query_year = (
+            query_dict.get("year", datetime.date.today().year)
+            if self.is_movie
+            else query_dict.get("first_air_date_year", datetime.date.today().year)
+        )
+
+        tmdb_id = ""
+        # 多季剧集:先不带年份搜索,再按对应季数的播出年份校验
+        # (第 1 季的推算年份就是种子名中的年份,不需要额外校验)
+        if not self.is_movie and season and season_year:
+            season_num = to_int(season)
+            season_year_int = to_int(season_year)
+            if season_num > 1 and season_year_int:
+                tmdb_id = self.get_tv_id_by_season(
+                    query_title, season_num, season_year_int
+                )
+        # 未匹配到,再按(推算的)首播年份搜索
+        if not tmdb_id:
+            tmdb_id = self.search_tmdb_id(query_title, query_year, year_deviation)
+
+        if not tmdb_id:
             logger.error(f"Failed to get tmdb_id for {query_title}")
             return {}
         tmdb_info = self.get_info_from_tmdb_by_id(tmdb_id)
@@ -238,13 +375,18 @@ class TMDB:
                             else translation.get("data")["title"]
                         )
                         break
+            original_name = f"{original_title} ({year}) {{tmdb-{tmdb_id}}}"
+            chinese_name = f"{title} ({year}) {{tmdb-{tmdb_id}}}"
             tmdb_name = (
-                f"[{title}] {original_title} ({year}) {{tmdb-{tmdb_id}}}"
+                f"[{title}] {original_name}"
                 if title and title != original_title
-                else f"{original_title} ({year}) {{tmdb-{tmdb_id}}}"
+                else original_name
             )
             if is_filename_length_gt_255(tmdb_name):
-                tmdb_name = f"{original_title} ({year}) {{tmdb-{tmdb_id}}}"
+                tmdb_name = original_name
+                # 原名也超长时，改用中文名，避免超出文件名长度限制。
+                if is_filename_length_gt_255(tmdb_name):
+                    tmdb_name = chinese_name
         is_anime, is_documentary, is_variety = False, False, False
         is_nc17 = False
         # 判断电视剧分类

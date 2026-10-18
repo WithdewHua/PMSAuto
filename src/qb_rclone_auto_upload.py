@@ -38,6 +38,7 @@ from src.utils import (
     remove_empty_folder,
     send_tg_msg,
     sumarize_tags,
+    to_int,
 )
 from tmdbv3api.exceptions import TMDbException
 
@@ -62,6 +63,81 @@ NSFW_FILTER_STATES = {
     "stoppedDL",
 }
 NSFW_SMALL_FILE_MAX_SIZE = 100 * 1024 * 1024
+
+# 视频文件扩展名,用于从种子文件列表里解析集号
+VIDEO_FILE_SUFFIXES = (
+    ".mkv",
+    ".mp4",
+    ".avi",
+    ".ts",
+    ".m2ts",
+    ".rmvb",
+    ".wmv",
+    ".flv",
+    ".mov",
+    ".iso",
+)
+# 剧集种子文件名里的集号(如 S01E25 / EP25)
+EPISODE_REGEX = r"[ep](\d{2,4})(?!\d)"
+# 季数/集数与 tmdb 不一致时打上的标签,人工确认后手动移除
+NEED_CONFIRM_TAG = "need_confirm"
+
+
+def get_max_episode_number(torrent, is_anime=False) -> int:
+    """解析种子中视频文件名里的最大集号,解析不到时返回 0"""
+    max_episode = 0
+    for file in torrent.files:
+        if file.get("priority") == 0:
+            continue
+        filename = os.path.basename(file.get("name") or "")
+        if not filename.lower().endswith(VIDEO_FILE_SUFFIXES):
+            continue
+        if is_anime:
+            episode = anitopy.parse(os.path.splitext(filename)[0]).get("episode_number")
+            if isinstance(episode, list):
+                episode = episode[-1] if episode else ""
+        else:
+            match = re.search(EPISODE_REGEX, filename, re.IGNORECASE)
+            episode = match.group(1) if match else ""
+        if str(episode).isdigit():
+            max_episode = max(max_episode, int(episode))
+    return max_episode
+
+
+def check_tv_season_mismatch(tmdb, tmdb_id, season, torrent, is_anime=False) -> str:
+    """检查种子的季数/集数与 tmdb 的季结构是否一致
+
+    返回不一致的原因,一致时返回空字符串。常见的不一致情况:
+    1. tmdb 中只有一季,但种子名分成了多季;
+    2. tmdb 中有多季,但种子把多季合并成了一季(集号超出该季的集数)。
+    """
+    season = str(season).strip()
+    if not season:
+        return ""
+
+    seasons_info = tmdb.get_tv_seasons_info(tmdb_id)
+    if not seasons_info:
+        logger.warning(f"Can not get seasons info of {tmdb_id}, skip season checking")
+        return ""
+
+    season_key = str(to_int(season))
+    if season_key not in seasons_info:
+        tmdb_seasons = ", ".join(sorted(seasons_info, key=to_int))
+        return f"season {season} is not in tmdb (tmdb seasons: {tmdb_seasons})"
+
+    # 特别篇(S00)本身就不规则,只校验该季是否存在
+    if to_int(season) == 0:
+        return ""
+
+    episode_count = seasons_info[season_key].get("episode_count") or 0
+    max_episode = get_max_episode_number(torrent, is_anime)
+    if episode_count and max_episode > episode_count:
+        return (
+            f"max episode {max_episode} exceeds tmdb season {season} "
+            f"episode count {episode_count}"
+        )
+
+    return ""
 
 
 def parse():
@@ -268,7 +344,8 @@ def main(src_dir=""):
                                         " ",
                                         torrent_name_match.group(2),
                                     )
-                                    .strip(".")
+                                    # 替换季数时留下的是空格,需要一并去除,否则名字会带上尾随空格
+                                    .strip(". ")
                                     .split(".")
                                 )
                                 year = torrent_name_match.group(3)
@@ -348,6 +425,12 @@ def main(src_dir=""):
                                 )
                         # torrent is downloaded, and not uploaded to GoogleDrive
                         if "up_done" not in tags:
+                            # 已标记待人工确认的种子,不做任何自动处理,等待人工移除标签
+                            if NEED_CONFIRM_TAG in tags:
+                                logger.info(
+                                    f"{torrent.name} is waiting for manual confirmation, skipping"
+                                )
+                                continue
                             tmdb_name = ""
                             tmdb_id = None
                             with TMDB(movie=is_movie) as tmdb:
@@ -484,9 +567,14 @@ def main(src_dir=""):
                                     # anime 种子名比较特殊,进行特殊处理
                                     if "Anime" in category:
                                         parse_rslt = anitopy.parse(torrent.name)
-                                        if not year_tag:
-                                            if season and int(season) != 1:
-                                                year = int(year) - int(season) + 1
+                                        # 种子名中的年份,通常为该季的播出年份
+                                        # 种子名中没有年份时不用按季校验,避免用默认年份误匹配
+                                        season_year = ""
+                                        # S00(特别篇)/S01 的年份不需要推算,只有多季剧集才需要
+                                        if not year_tag and season and int(season) > 1:
+                                            if parse_rslt.get("anime_year"):
+                                                season_year = year
+                                            year = int(year) - int(season) + 1
                                         if not local_record:
                                             tmdb_info = tmdb.get_info_from_tmdb(
                                                 {
@@ -494,6 +582,8 @@ def main(src_dir=""):
                                                     "first_air_date_year": int(year),
                                                 },
                                                 year_deviation=tv_year_deviation,
+                                                season=season,
+                                                season_year=season_year,
                                             )
                                             tmdb_name = tmdb_info.get("tmdb_name")
                                             tmdb_id = tmdb_info.get("tmdb_id")
@@ -504,14 +594,18 @@ def main(src_dir=""):
                                     else:
                                         # 匹配到年份
                                         if torrent_name_match:
+                                            # 种子名中的年份,通常为该季的播出年份
+                                            # S00(特别篇)/S01 的年份不需要推算,只有多季剧集才需要
+                                            season_year = ""
                                             if (
                                                 not year_tag
                                                 and season
-                                                and int(season) != 1
+                                                and int(season) > 1
                                                 and not re.search(
                                                     r"HHWEB", torrent.name
                                                 )
                                             ):
+                                                season_year = year
                                                 year = int(year) - int(season) + 1
                                             # rename if there is chinese
                                             cn_match = re.match(
@@ -547,6 +641,8 @@ def main(src_dir=""):
                                                                         ),
                                                                     },
                                                                     year_deviation=tv_year_deviation,
+                                                                    season=season,
+                                                                    season_year=season_year,
                                                                 )
                                                             tmdb_name = tmdb_info.get(
                                                                 "tmdb_name"
@@ -595,6 +691,8 @@ def main(src_dir=""):
                                                                     ),
                                                                 },
                                                                 year_deviation=tv_year_deviation,
+                                                                season=season,
+                                                                season_year=season_year,
                                                             )
                                                         tmdb_name = tmdb_info.get(
                                                             "tmdb_name"
@@ -634,6 +732,46 @@ def main(src_dir=""):
                                         text=f"Renaming `{torrent.name}` failed, please adjust manually",
                                     )
                                     continue
+                                # 季数/集数与 tmdb 不一致时,打标等待人工确认,不做自动处理
+                                if (
+                                    query_flag
+                                    and not is_movie
+                                    and tmdb_id
+                                    and season
+                                    and "manual" not in tags
+                                    and re.search(r"TVShows|Anime", category)
+                                ):
+                                    mismatch = check_tv_season_mismatch(
+                                        tmdb,
+                                        tmdb_id,
+                                        season,
+                                        torrent,
+                                        is_anime=bool(re.search(r"Anime", category)),
+                                    )
+                                    if mismatch:
+                                        confirm_tags = [
+                                            f"T{tmdb_id}",
+                                            f"S{str(season).zfill(2)}",
+                                            NEED_CONFIRM_TAG,
+                                        ]
+                                        logger.warning(
+                                            f"{torrent.name}: {mismatch}, tagging "
+                                            f"{', '.join(confirm_tags)} and waiting for "
+                                            f"manual confirmation"
+                                        )
+                                        qbt_client.torrents_add_tags(
+                                            tags=confirm_tags,
+                                            torrent_hashes=torrent.hash,
+                                        )
+                                        send_tg_msg(
+                                            chat_id=TG_CHAT_ID,
+                                            text=(
+                                                f"`{torrent.name}` 的季数/集数与 TMDB 不一致\n"
+                                                f"原因: `{mismatch}`\n"
+                                                f"已打上 `{', '.join(confirm_tags)}` 标签,确认后请移除 `{NEED_CONFIRM_TAG}`"
+                                            ),
+                                        )
+                                        continue
                                 # add season info for tvshows
                                 if re.search(r"TVShows|Anime", category) and season:
                                     save_name = (
