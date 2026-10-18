@@ -11,6 +11,7 @@ import pytest
 from qb_fakes import FakeTorrent
 
 from src.qb_rclone_auto_upload import (
+    RoundNotifier,
     check_tv_season_mismatch,
     clean_title_for_query,
     get_max_episode_number,
@@ -24,6 +25,125 @@ def _video_files(count, prefix="E", suffix=".mkv", priority=1):
         {"name": f"Show/{prefix}{i:02d}{suffix}", "size": 10**9, "priority": priority}
         for i in range(1, count + 1)
     ]
+
+
+# ---------------------------------------------------------------------------
+# RoundNotifier:一轮的通知合并成一条发送
+# ---------------------------------------------------------------------------
+
+
+class TestRoundNotifier:
+    """把一轮内的通知收集起来,轮次结束时只发一条汇总"""
+
+    @staticmethod
+    def _collect(monkeypatch):
+        import src.qb_rclone_auto_upload as app
+
+        sent = []
+        monkeypatch.setattr(app, "send_tg_msg", lambda **kwargs: sent.append(kwargs))
+        return sent
+
+    def test_empty_does_not_send(self, monkeypatch):
+        sent = self._collect(monkeypatch)
+
+        RoundNotifier().flush()
+
+        assert sent == []
+
+    def test_aggregates_into_single_message(self, monkeypatch):
+        sent = self._collect(monkeypatch)
+        notifier = RoundNotifier()
+
+        notifier.add("confirm", "A.S01", "年份对不上")
+        notifier.add("failed", "B.S01", "Renaming failed")
+        notifier.add("done", "C.S01", "已入库")
+        notifier.flush()
+
+        assert len(sent) == 1
+        assert sent[0]["parse_mode"] == "html"
+        text = sent[0]["text"]
+        assert "本轮通知 3 条" in text
+        assert "待人工确认 1" in text
+        assert "处理失败 1" in text
+        assert "已入库 1" in text
+        assert "<code>A.S01</code>" in text
+
+    def test_dedupes_identical_items(self, monkeypatch):
+        sent = self._collect(monkeypatch)
+        notifier = RoundNotifier()
+
+        notifier.add("failed", "A.S01", "Renaming failed")
+        notifier.add("failed", "A.S01", "Renaming failed")
+        notifier.add("failed", "A.S01", "另一个原因")
+
+        assert len(notifier) == 2
+        notifier.flush()
+        assert "处理失败 2" in sent[0]["text"]
+
+    def test_category_order_is_fixed(self, monkeypatch):
+        sent = self._collect(monkeypatch)
+        notifier = RoundNotifier()
+
+        notifier.add("done", "D", "")
+        notifier.add("info", "E", "")
+        notifier.add("failed", "B", "")
+        notifier.add("confirm", "A", "")
+        notifier.add("skipped", "C", "")
+        notifier.flush()
+
+        text = sent[0]["text"]
+        positions = [
+            text.index(title)
+            for title in ["待人工确认", "处理失败", "跳过", "已入库", "其他"]
+        ]
+        assert positions == sorted(positions)
+
+    def test_html_special_chars_are_escaped(self, monkeypatch):
+        sent = self._collect(monkeypatch)
+        notifier = RoundNotifier()
+
+        notifier.add("failed", "Airota&VCB-Studio.S01", "a<b>c")
+        notifier.flush()
+
+        text = sent[0]["text"]
+        assert "Airota&amp;VCB-Studio.S01" in text
+        assert "a&lt;b&gt;c" in text
+        # 不能出现未转义的原始字符
+        assert "&VCB" not in text
+        assert "<b>" not in text
+
+    def test_caps_items_per_category(self, monkeypatch):
+        sent = self._collect(monkeypatch)
+        notifier = RoundNotifier()
+
+        for i in range(RoundNotifier.MAX_ITEMS_PER_CATEGORY + 5):
+            notifier.add("failed", f"Show{i}", "Renaming failed")
+        notifier.flush()
+
+        text = sent[0]["text"]
+        assert f"处理失败 {RoundNotifier.MAX_ITEMS_PER_CATEGORY + 5}" in text
+        assert "还有 5 条未列出" in text
+        assert text.count("• <code>") == RoundNotifier.MAX_ITEMS_PER_CATEGORY
+
+    def test_flush_clears_items(self, monkeypatch):
+        sent = self._collect(monkeypatch)
+        notifier = RoundNotifier()
+
+        notifier.add("failed", "A", "")
+        notifier.flush()
+        notifier.flush()
+
+        assert len(sent) == 1
+        assert len(notifier) == 0
+
+    def test_detail_is_optional(self, monkeypatch):
+        sent = self._collect(monkeypatch)
+        notifier = RoundNotifier()
+
+        notifier.add("failed", "A.S01")
+        notifier.flush()
+
+        assert "• <code>A.S01</code>\n" in sent[0]["text"] + "\n"
 
 
 # ---------------------------------------------------------------------------
@@ -477,6 +597,106 @@ class TestMainNoYearInName:
             "GD-TVShows2:/Inbox/TVShows/Black Butler (2008) {tmdb-50712}/Season 01"
         ]
         assert result.tagged_tags == [["up_done"]]
+
+
+class TestMainRoundNotification:
+    """一轮内的多条通知只发一条 TG 汇总消息"""
+
+    def test_multiple_torrents_produce_single_message(self, api, run_main):
+        """两个种子都失败时:打标各自进行,但 TG 只发一条汇总"""
+        api.tv_search["Nope"] = []
+        api.tv_search["Nada"] = []
+
+        result = run_main(
+            [
+                FakeTorrent("Nope.S01.1080p.WEB-DL"),
+                FakeTorrent("Nada.S01.1080p.WEB-DL"),
+            ]
+        )
+
+        assert result.exceptions == []
+        assert result.uploads == []
+        assert len(result.tg_msgs) == 1
+        text = result.tg_msgs[0]["text"]
+        assert result.tg_msgs[0]["parse_mode"] == "html"
+        assert "本轮通知 2 条" in text
+        assert "处理失败 2" in text
+        assert "<code>Nope.S01.1080p.WEB-DL</code>" in text
+        assert "<code>Nada.S01.1080p.WEB-DL</code>" in text
+
+    def test_mixed_categories_in_one_message(self, api, run_main):
+        """待确认 + 失败 + 已入库 混在一轮里也只发一条"""
+        # 年份对不上 -> 待人工确认
+        api.tv_search["Fargo"] = lambda params: (
+            [tv_result(60622, "Fargo", first_air_date="2014-04-15")]
+            if params.get("first_air_date_year") in (None, 2014)
+            else []
+        )
+        api.tv_details["60622"] = tv_details(
+            first_air_date="2014-04-15",
+            seasons=[season_entry(1, "2014-04-15", 10)],
+        )
+        # 正常入库
+        api.tv_search["Slow Horses"] = [tv_result(95480, "Slow Horses")]
+        api.tv_details["95480"] = tv_details(
+            name="Slow Horses",
+            original_name="Slow Horses",
+            first_air_date="2022-04-01",
+            seasons=[season_entry(1, "2022-04-01", 6)],
+        )
+
+        result = run_main(
+            [
+                FakeTorrent("Fargo.S02.2020.1080p.WEB-DL"),
+                FakeTorrent("Slow.Horses.S01.2022.1080p.WEB-DL"),
+            ]
+        )
+
+        assert result.exceptions == []
+        assert len(result.tg_msgs) == 1
+        text = result.tg_msgs[0]["text"]
+        assert "本轮通知 2 条" in text
+        assert "待人工确认 1" in text
+        assert "已入库 1" in text
+        # 待人工确认排在已入库前面
+        assert text.index("待人工确认") < text.index("已入库")
+
+    def test_no_notification_when_nothing_happens(self, api, run_main):
+        """本轮没有任何通知时不发消息"""
+        result = run_main([])
+
+        assert result.exceptions == []
+        assert result.tg_msgs == []
+
+    def test_need_confirm_skip_does_not_notify(self, api, run_main):
+        """已带 need_confirm 的种子直接跳过,不产生通知"""
+        api.tv_search["Fargo"] = [tv_result(60622, "Fargo")]
+        api.tv_details["60622"] = tv_details()
+
+        result = run_main(
+            FakeTorrent("Fargo.S02.2020.1080p.WEB-DL", tags="A-test, need_confirm")
+        )
+
+        assert result.tg_msgs == []
+
+    def test_flush_runs_even_if_round_raises(self, api, run_main, monkeypatch):
+        """轮次中途抛异常时,已收集的通知仍要发出去(不能默默丢掉)"""
+        import src.qb_rclone_auto_upload as app
+
+        api.tv_search["Nope"] = []
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("dump failed")
+
+        monkeypatch.setattr(app, "dump_json", boom)
+
+        result = run_main(FakeTorrent("Nope.S01.1080p.WEB-DL"))
+
+        # 轮次级异常被吞掉并记录
+        assert len(result.exceptions) == 1
+        # 但通知仍然发出去了
+        assert len(result.tg_msgs) == 1
+        assert "处理失败 1" in result.tg_msgs[0]["text"]
 
 
 class TestMainAnimeYearExtraction:

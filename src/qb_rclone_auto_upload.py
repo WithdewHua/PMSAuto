@@ -212,6 +212,78 @@ def skip_nsfw_small_files(qbt_client, torrent):
     )
 
 
+# 通知分类:(键, 汇总消息里的标题)。列表顺序即显示顺序
+NOTIFY_CATEGORIES = (
+    ("confirm", "待人工确认"),
+    ("failed", "处理失败"),
+    ("skipped", "跳过"),
+    ("done", "已入库"),
+    ("info", "其他"),
+)
+
+
+class RoundNotifier:
+    """收集一轮内的通知,轮次结束时合并成一条发送
+
+    原来每个种子每条消息都单独发一条 TG,一轮里可能有十几条;现在同一轮只发
+    一条汇总,大幅减少通知数量。同一轮内完全相同的条目会自动去重。
+
+    用 HTML 解析模式(与 media_handle.py 里一致):动态内容放进 ``<code>`` 里,
+    只需转义 ``& < >`` 三个字符,比 markdownv2 稳妥。
+    """
+
+    # 每个分类最多列出这么多条,避免汇总消息过长(Telegram 上限 4096 字符)
+    MAX_ITEMS_PER_CATEGORY = 10
+
+    def __init__(self):
+        self._items = []
+        self._seen = set()
+
+    def add(self, category, torrent_name, detail=""):
+        """记录一条通知;完全相同的条目只保留一次"""
+        item = (category, str(torrent_name), str(detail))
+        if item in self._seen:
+            return
+        self._seen.add(item)
+        self._items.append(item)
+
+    def __len__(self):
+        return len(self._items)
+
+    @staticmethod
+    def _escape(text):
+        """HTML 解析模式下只需转义 & < >"""
+        return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    def build_text(self):
+        """生成汇总消息"""
+        lines = [f"PMSAuto 本轮通知 {len(self._items)} 条"]
+        for key, title in NOTIFY_CATEGORIES:
+            items = [item for item in self._items if item[0] == key]
+            if not items:
+                continue
+            lines.append("")
+            lines.append(f"{title} {len(items)}")
+            for _, torrent_name, detail in items[: self.MAX_ITEMS_PER_CATEGORY]:
+                line = f"• <code>{self._escape(torrent_name)}</code>"
+                if detail:
+                    line += f" {self._escape(detail)}"
+                lines.append(line)
+            hidden = len(items) - self.MAX_ITEMS_PER_CATEGORY
+            if hidden > 0:
+                lines.append(f"• 还有 {hidden} 条未列出")
+        return "\n".join(lines)
+
+    def flush(self):
+        """把本轮收集到的通知合并成一条发送;没有内容时不发送"""
+        if not self._items:
+            return
+        text = self.build_text()
+        self._items.clear()
+        self._seen.clear()
+        send_tg_msg(chat_id=TG_CHAT_ID, text=text, parse_mode="html")
+
+
 def main(src_dir=""):
     # instantiate a Client using the appropriate WebUI configuration
     qbt_client = qbittorrentapi.Client(
@@ -240,6 +312,8 @@ def main(src_dir=""):
 
     # retrieve torrents filtered by tag
     while True:
+        # 本轮通知:先收集,轮次结束时合并成一条发送,避免 TG 刷屏
+        notifier = RoundNotifier()
         try:
             # 上传完的种子但没有处理的种子
             try:
@@ -808,15 +882,12 @@ def main(src_dir=""):
                                         tags=confirm_tags,
                                         torrent_hashes=torrent.hash,
                                     )
-                                    send_tg_msg(
-                                        chat_id=TG_CHAT_ID,
-                                        text=(
-                                            f"`{torrent.name}` {reason} TMDB {media_kind}\n"
-                                            f"仅按标题匹配到 `{tmdb_name}` (tmdb-{tmdb_id}),"
-                                            f"可能不是同一部\n"
-                                            f"已打上 `{', '.join(confirm_tags)}` 标签,"
-                                            f"确认后请移除 `{NEED_CONFIRM_TAG}`"
-                                        ),
+                                    notifier.add(
+                                        "confirm",
+                                        torrent.name,
+                                        f"{reason} TMDB {media_kind}; "
+                                        f"仅按标题匹配到 {tmdb_name}; "
+                                        f"已打上 {', '.join(confirm_tags)}",
                                     )
                                     continue
                                 # stop if rename fail
@@ -828,9 +899,10 @@ def main(src_dir=""):
                                     logger.error(
                                         f"Renaming {torrent.name} failed, please adjust manually"
                                     )
-                                    send_tg_msg(
-                                        chat_id=TG_CHAT_ID,
-                                        text=f"Renaming `{torrent.name}` failed, please adjust manually",
+                                    notifier.add(
+                                        "failed",
+                                        torrent.name,
+                                        "Renaming failed, 需人工处理",
                                     )
                                     continue
                                 # 季数/集数与 tmdb 不一致时,打标等待人工确认,不做自动处理
@@ -864,13 +936,11 @@ def main(src_dir=""):
                                             tags=confirm_tags,
                                             torrent_hashes=torrent.hash,
                                         )
-                                        send_tg_msg(
-                                            chat_id=TG_CHAT_ID,
-                                            text=(
-                                                f"`{torrent.name}` 的季数/集数与 TMDB 不一致\n"
-                                                f"原因: `{mismatch}`\n"
-                                                f"已打上 `{', '.join(confirm_tags)}` 标签,确认后请移除 `{NEED_CONFIRM_TAG}`"
-                                            ),
+                                        notifier.add(
+                                            "confirm",
+                                            torrent.name,
+                                            f"季数/集数与 TMDB 不一致: {mismatch}; "
+                                            f"已打上 {', '.join(confirm_tags)}",
                                         )
                                         continue
                                 # add season info for tvshows
@@ -981,27 +1051,30 @@ def main(src_dir=""):
                                     logger.error(
                                         f"Can not find files of {torrent.name}"
                                     )
-                                    send_tg_msg(
-                                        chat_id=TG_CHAT_ID,
-                                        text=f"Can not find files of `{torrent.name}`",
+                                    notifier.add(
+                                        "failed",
+                                        torrent.name,
+                                        "找不到种子里的文件",
                                     )
                                     continue
                                 # 检查文件夹下的文件列表，确保文件无误才进行传输
                                 flag, files = get_file_list(src_path)
                                 if not flag:
                                     logger.error(f"Checking files list failed: {files}")
-                                    send_tg_msg(
-                                        chat_id=TG_CHAT_ID,
-                                        text=f"Checking `{torrent.name}` files list failed, ignore",
+                                    notifier.add(
+                                        "failed",
+                                        torrent.name,
+                                        f"读取文件列表失败: {files}",
                                     )
                                     continue
                                 if not set(torrent_files).issubset(set(files)):
                                     logger.error(
                                         f"{torrent.name} files not ready yet, ignore"
                                     )
-                                    send_tg_msg(
-                                        chat_id=TG_CHAT_ID,
-                                        text=f"`{torrent.name}` files not ready yet, ignore",
+                                    notifier.add(
+                                        "skipped",
+                                        torrent.name,
+                                        "文件未就绪,稍后重试",
                                     )
                                     continue
 
@@ -1022,9 +1095,10 @@ def main(src_dir=""):
                                 )
                             except Exception as e:
                                 logger.error(f"Copying {torrent.name} failed: {e}")
-                                send_tg_msg(
-                                    chat_id=TG_CHAT_ID,
-                                    text=f"Copying `{torrent.name}` failed",
+                                notifier.add(
+                                    "failed",
+                                    torrent.name,
+                                    f"rclone 上传失败: {e}",
                                 )
                             else:
                                 # check the target folder after copying
@@ -1037,9 +1111,10 @@ def main(src_dir=""):
                                 # 空文件夹或者无文件夹，说明上传失败了，不再处理该种子，等待下轮处理
                                 if rslt.returncode or (not rslt.stdout):
                                     logger.error(f"Checking {torrent.name} failed")
-                                    send_tg_msg(
-                                        chat_id=TG_CHAT_ID,
-                                        text=f"Checking `{torrent.name}` failed",
+                                    notifier.add(
+                                        "failed",
+                                        torrent.name,
+                                        "上传后校验失败,等待下轮重试",
                                     )
                                     continue
                                 else:
@@ -1060,17 +1135,19 @@ def main(src_dir=""):
                                             logger.error(
                                                 f"Deleting sample folder in {google_drive_save_path} failed"
                                             )
-                                            send_tg_msg(
-                                                chat_id=TG_CHAT_ID,
-                                                text=f"Deleting sample folder in `{google_drive_save_path}` failed",
+                                            notifier.add(
+                                                "failed",
+                                                google_drive_save_path,
+                                                "删除 Sample 目录失败",
                                             )
                                         else:
                                             logger.info(
                                                 f"Deleting sample folder in {google_drive_save_path} succeed"
                                             )
-                                            send_tg_msg(
-                                                chat_id=TG_CHAT_ID,
-                                                text=f"Deleting sample folder in `{google_drive_save_path}` succeed",
+                                            notifier.add(
+                                                "info",
+                                                google_drive_save_path,
+                                                "删除 Sample 目录成功",
                                             )
 
                                 # upload successfully, update torrent's info
@@ -1090,9 +1167,10 @@ def main(src_dir=""):
                                     qbt_client.torrents_delete(
                                         delete_files=True, torrent_hashes=torrent.hash
                                     )
-                                send_tg_msg(
-                                    chat_id=TG_CHAT_ID,
-                                    text=f"`{save_name if save_name else torrent.name}` 已入库",
+                                notifier.add(
+                                    "done",
+                                    save_name if save_name else torrent.name,
+                                    "已入库",
                                 )
 
                             handle_flag = True
@@ -1133,17 +1211,19 @@ def main(src_dir=""):
                                 # tmdb resource deleted
                                 except TMDbException as e:
                                     logger.error(f"Exception happens: {e}")
-                                    send_tg_msg(
-                                        chat_id=TG_CHAT_ID,
-                                        text=f"Failed to get TMDB item for `{torrent.name}`, please check……",
+                                    notifier.add(
+                                        "failed",
+                                        torrent.name,
+                                        "TMDB 条目已删除,请检查",
                                     )
                                     if media_info_match_key in media_info:
                                         media_info.pop(media_info_match_key)
                                 except Exception as e:
                                     logger.error(f"Exception happens: {e}")
-                                    send_tg_msg(
-                                        chat_id=TG_CHAT_ID,
-                                        text=f"Failed to do auto management for `{torrent.name}`, try again later……",
+                                    notifier.add(
+                                        "failed",
+                                        torrent.name,
+                                        "自动整理失败,稍后重试",
                                     )
                                     # 可能因为挂载缓存问题，导致无法找到文件夹，先做记录后续再尝试
                                     to_handle.update(
@@ -1199,9 +1279,10 @@ def main(src_dir=""):
                             logger.warning(
                                 f"{torrent.name} is in {torrent.state} state, need checking"
                             )
-                            send_tg_msg(
-                                chat_id=TG_CHAT_ID,
-                                text=f"`{torrent.name}` is in `{torrent.state}` state, need checking",
+                            notifier.add(
+                                "failed",
+                                torrent.name,
+                                f"种子状态异常: {torrent.state}",
                             )
                         else:
                             logger.debug(
@@ -1233,9 +1314,10 @@ def main(src_dir=""):
                         )
                     except Exception as e:
                         logger.error(f"Exception happens: {e}")
-                        send_tg_msg(
-                            chat_id=TG_CHAT_ID,
-                            text=f"Failed to do auto management for `{t}`, try again later……",
+                        notifier.add(
+                            "failed",
+                            t,
+                            "自动整理失败,稍后重试",
                         )
                     else:
                         logger.info(f"Processed {t} successfully")
@@ -1254,6 +1336,12 @@ def main(src_dir=""):
         # 处理本地资源，可能是手动加入的或者处理失败的
         if HANDLE_LOCAL_MEDIA:
             handle_local_media()
+
+        # 本轮通知汇总:合并成一条发送(没有内容时不发送)
+        try:
+            notifier.flush()
+        except Exception as e:
+            logger.error(f"Failed to send round notification: {e}")
 
         # check interval
         time.sleep(5)
