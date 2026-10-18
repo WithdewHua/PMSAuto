@@ -32,6 +32,11 @@ rclone_log_file = f"/tmp/rclone_{rc_addr}.log"
 check_after_start = 5  # 在拉起rclone进程后，休息xxs后才开始检查rclone状态，防止 rclone rc core/stats 报错退出
 check_interval = 3  # 主进程每次进行rclone rc core/stats检查的间隔
 
+# 启动后的预热检查次数。刚拉起 rclone 时它可能还在扫描源目录/比对目标，
+# 此时 transferring 为空、速度为 0，任何 switch 判断都不可靠，
+# 会把健康的 SA 误判为限速并打入冷却，因此前几次检查只记录进度，不做判断。
+switch_check_warmup = 3
+
 # rclone帐号更换监测条件
 switch_sa_level = 1  # 需要满足的规则条数，数字越大切换条件越严格，一定小于下面True（即启用）的数量，即 1 - 5(max)
 switch_sa_rules = {
@@ -268,6 +273,7 @@ def auto_rclone(src_path, dest_path, files_from=None, action="copy"):
             cnt_403_retry = 0
             cnt_low_speed = 0
             cnt_transfer_last = 0
+            cnt_check = 0
             while True:
                 try:
                     response = subprocess.check_output(
@@ -321,6 +327,18 @@ def auto_rclone(src_path, dest_path, files_from=None, action="copy"):
                     logger.info(
                         "Rclone has completed the transfer. No need to check switch conditions."
                     )
+                    time.sleep(check_interval)
+                    continue
+
+                # 预热期只记录进度，不做 switch 判断，避免把刚启动、
+                # 尚未开始传输的 rclone 误判为限速
+                cnt_check += 1
+                if cnt_check <= switch_check_warmup:
+                    logger.debug(
+                        "Warm-up check %s/%s, skip switch conditions."
+                        % (cnt_check, switch_check_warmup)
+                    )
+                    cnt_transfer_last = cnt_transfer
                     time.sleep(check_interval)
                     continue
 
