@@ -30,3 +30,14 @@ allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["./src"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+]
+
+[tool.pytest.ini_options]
+# 让 src 包在仓库根目录下可导入(与脚本直接运行时的行为一致)
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-ra"
