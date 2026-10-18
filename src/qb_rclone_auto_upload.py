@@ -344,8 +344,11 @@ def main(src_dir=""):
                                         " ",
                                         torrent_name_match.group(2),
                                     )
-                                    # 替换季数时留下的是空格,需要一并去除,否则名字会带上尾随空格
-                                    .strip(". ")
+                                    # 注意:这里不能把尾随空格去掉。name 会参与
+                                    # media_info_match_key 的拼接,改变解析结果会让
+                                    # 已有缓存记录全部失配。尾随空格在查询 tmdb 时
+                                    # 由 tmdb.py 统一 strip 处理。
+                                    .strip(".")
                                     .split(".")
                                 )
                                 year = torrent_name_match.group(3)

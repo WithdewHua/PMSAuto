@@ -194,6 +194,8 @@ class TMDB:
         种子名中的年份通常是该季的播出年份,但部分种子用的是剧集首播年份,
         因此两种口径都接受。
         """
+        # 种子名解析后可能带尾随空格,直接拿去比较会永远匹配不上
+        query_title = str(query_title).strip()
         try:
             res = self.tmdb_search.tv_shows({"query": query_title})
         except Exception as e:
@@ -244,6 +246,8 @@ class TMDB:
         self, query_title: str, query_year: int, year_deviation: int = 0
     ) -> str:
         """按标题(可带年份)搜索,返回 tmdb_id,查询失败时返回空字符串"""
+        # 种子名解析后可能带尾随空格,直接拿去比较会永远匹配不上
+        query_title = str(query_title).strip()
         search_func = (
             self.tmdb_search.movies if self.is_movie else self.tmdb_search.tv_shows
         )
