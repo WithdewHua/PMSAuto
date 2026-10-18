@@ -407,6 +407,24 @@ def parse_torrent_name(torrent, category, tags):
     )
 
 
+@dataclass
+class TmdbQueryResult:
+    """``query_tmdb_by_name`` 的结果
+
+    字段为 None/"" 表示没查到;``year`` 可能被改成推算出的首播年。
+    """
+
+    tmdb_name: object
+    tmdb_id: object
+    year: object
+    year_mismatch: bool
+    is_anime: object
+    is_documentary: object
+    is_variety: object
+    is_nc17: object
+    save_name: object
+
+
 def select_library_and_configs(
     category, is_anime, is_variety, is_documentary, query_flag, tmdb_name, year
 ):
@@ -619,6 +637,187 @@ def upload_to_gdrive(
             "已入库",
         )
     return UPLOAD_DONE
+
+
+def query_tmdb_by_name(
+    tmdb,
+    torrent,
+    category,
+    name,
+    season,
+    query_flag,
+    is_movie,
+    local_record,
+    year_known,
+    year_tag,
+    # 当前身份(记录未命中时的初始值)。函数只在真正发起查询的分支里更新它们,
+    # 所以必须把现值传进来,不能在里面重新初始化。
+    tmdb_name,
+    tmdb_id,
+    year,
+    year_mismatch,
+    is_anime,
+    is_documentary,
+    is_variety,
+    is_nc17,
+    save_name,
+):
+    """记录未命中时,按种子名(或其中的中文名)查询 TMDB
+
+    从 main() 里搬出来的(原来嵌在 1061 行的 main 中,缩进 36 层,是整个函数
+    嵌套最深的地方)。两条路径:
+    - Anime:直接用 anitopy 解析出的标题 + 季数查,多季剧集先按季播出年份校验
+    - 一般种子:有年份时按标题(或中文名)查;种子名里没有年份时不做年份过滤,
+      直接按标题查 —— 拿假年份过滤只会把正确结果滤掉
+
+    注意 ``year`` 在多季剧集里会被改成推算出的首播年(``year - season + 1``),
+    所以必须作为返回值传回调用方。
+
+    Returns:
+        ``TmdbQueryResult``;字段为空表示没查到。
+    """
+    tv_year_deviation = 0
+    movie_year_deviation = 0
+
+    # anime 种子名比较特殊,进行特殊处理
+    if "Anime" in category:
+        # 种子名中的年份,通常为该季的播出年份
+        # 种子名中没有年份时不用按季校验,避免用默认年份误匹配
+        season_year = ""
+        # S00(特别篇)/S01 的年份不需要推算,只有多季剧集才需要
+        if not year_tag and season and int(season) > 1:
+            if year_known:
+                season_year = year
+            year = int(year) - int(season) + 1
+        if not local_record:
+            tmdb_info = tmdb.get_info_from_tmdb(
+                {
+                    "query": name,
+                    "first_air_date_year": int(year),
+                },
+                year_deviation=tv_year_deviation,
+                season=season,
+                season_year=season_year,
+                year_known=year_known,
+            )
+            tmdb_name = tmdb_info.get("tmdb_name")
+            tmdb_id = tmdb_info.get("tmdb_id")
+            year_mismatch = tmdb_info.get("year_mismatch")
+        save_name = torrent.name if not tmdb_name else tmdb_name
+    # 一般种子
+    else:
+        # 匹配到年份
+        if year_known:
+            # 种子名中的年份,通常为该季的播出年份
+            # S00(特别篇)/S01 的年份不需要推算,只有多季剧集才需要
+            season_year = ""
+            if (
+                not year_tag
+                and season
+                and int(season) > 1
+                and not re.search(r"HHWEB", torrent.name)
+            ):
+                season_year = year
+                year = int(year) - int(season) + 1
+            # rename if there is chinese
+            cn_match = re.match(
+                r"\[?([\u4e00-\u9fa5]+.*?[\u4e00-\u9fa5]*?)\]? (?![\u4e00-\u9fa5]+)(.+)$",
+                name,
+            )
+            if cn_match:
+                if query_flag and not local_record:
+                    # query tmdb with chinese or other language
+                    for i in range(2):
+                        _g = i + 1
+                        if is_movie:
+                            tmdb_info = tmdb.get_info_from_tmdb(
+                                {
+                                    "query": cn_match.group(_g),
+                                    "year": int(year),
+                                },
+                                year_deviation=movie_year_deviation,
+                            )
+                        else:
+                            tmdb_info = tmdb.get_info_from_tmdb(
+                                {
+                                    "query": cn_match.group(_g),
+                                    "first_air_date_year": int(year),
+                                },
+                                year_deviation=tv_year_deviation,
+                                season=season,
+                                season_year=season_year,
+                            )
+                        tmdb_name = tmdb_info.get("tmdb_name")
+                        tmdb_id = tmdb_info.get("tmdb_id")
+                        year_mismatch = tmdb_info.get("year_mismatch")
+                        is_anime = tmdb_info.get("is_anime")
+                        is_documentary = tmdb_info.get("is_documentary")
+                        is_variety = tmdb_info.get("is_variety")
+                        is_nc17 = tmdb_info.get("is_nc17")
+                        if tmdb_name:
+                            break
+                save_name = (
+                    f"[{cn_match.group(1)}] {cn_match.group(2)} ({year})"
+                    if not tmdb_name
+                    else tmdb_name
+                )
+            else:
+                if query_flag and not local_record:
+                    if is_movie:
+                        tmdb_info = tmdb.get_info_from_tmdb(
+                            {
+                                "query": name,
+                                "year": int(year),
+                            },
+                            year_deviation=movie_year_deviation,
+                        )
+                    else:
+                        tmdb_info = tmdb.get_info_from_tmdb(
+                            {
+                                "query": name,
+                                "first_air_date_year": int(year),
+                            },
+                            year_deviation=tv_year_deviation,
+                            season=season,
+                            season_year=season_year,
+                        )
+                    tmdb_name = tmdb_info.get("tmdb_name")
+                    tmdb_id = tmdb_info.get("tmdb_id")
+                    year_mismatch = tmdb_info.get("year_mismatch")
+                    is_anime = tmdb_info.get("is_anime")
+                    is_documentary = tmdb_info.get("is_documentary")
+                    is_variety = tmdb_info.get("is_variety")
+                    is_nc17 = tmdb_info.get("is_nc17")
+                    save_name = name + " " + f"({year})" if not tmdb_name else tmdb_name
+
+        # 种子名里没有年份:不做年份过滤(拿假年份过滤
+        # 只会把正确结果滤掉),直接按标题查;命中后
+        # year_mismatch=True,由下面统一强制人工确认
+        elif query_flag and not local_record:
+            tmdb_info = tmdb.get_info_from_tmdb(
+                {"query": clean_title_for_query(name)},
+                season=season,
+                year_known=False,
+            )
+            tmdb_name = tmdb_info.get("tmdb_name")
+            tmdb_id = tmdb_info.get("tmdb_id")
+            year_mismatch = tmdb_info.get("year_mismatch")
+            is_anime = tmdb_info.get("is_anime")
+            is_documentary = tmdb_info.get("is_documentary")
+            is_variety = tmdb_info.get("is_variety")
+            is_nc17 = tmdb_info.get("is_nc17")
+            save_name = tmdb_name or name
+    return TmdbQueryResult(
+        tmdb_name=tmdb_name,
+        tmdb_id=tmdb_id,
+        year=year,
+        year_mismatch=year_mismatch,
+        is_anime=is_anime,
+        is_documentary=is_documentary,
+        is_variety=is_variety,
+        is_nc17=is_nc17,
+        save_name=save_name,
+    )
 
 
 def main(src_dir=""):
@@ -956,182 +1155,36 @@ def main(src_dir=""):
                                         continue
                                 # 否则通过种子名字进行查询
                                 else:
-                                    # year_deviation 恒为 0(不做年份回退)
-                                    tv_year_deviation = 0
-                                    movie_year_deviation = 0
-
-                                    # anime 种子名比较特殊,进行特殊处理
-                                    if "Anime" in category:
-                                        # 种子名中的年份,通常为该季的播出年份
-                                        # 种子名中没有年份时不用按季校验,避免用默认年份误匹配
-                                        season_year = ""
-                                        # S00(特别篇)/S01 的年份不需要推算,只有多季剧集才需要
-                                        if not year_tag and season and int(season) > 1:
-                                            if year_known:
-                                                season_year = year
-                                            year = int(year) - int(season) + 1
-                                        if not local_record:
-                                            tmdb_info = tmdb.get_info_from_tmdb(
-                                                {
-                                                    "query": name,
-                                                    "first_air_date_year": int(year),
-                                                },
-                                                year_deviation=tv_year_deviation,
-                                                season=season,
-                                                season_year=season_year,
-                                                year_known=year_known,
-                                            )
-                                            tmdb_name = tmdb_info.get("tmdb_name")
-                                            tmdb_id = tmdb_info.get("tmdb_id")
-                                            year_mismatch = tmdb_info.get(
-                                                "year_mismatch"
-                                            )
-                                        save_name = (
-                                            torrent.name if not tmdb_name else tmdb_name
-                                        )
-                                    # 一般种子
-                                    else:
-                                        # 匹配到年份
-                                        if year_known:
-                                            # 种子名中的年份,通常为该季的播出年份
-                                            # S00(特别篇)/S01 的年份不需要推算,只有多季剧集才需要
-                                            season_year = ""
-                                            if (
-                                                not year_tag
-                                                and season
-                                                and int(season) > 1
-                                                and not re.search(
-                                                    r"HHWEB", torrent.name
-                                                )
-                                            ):
-                                                season_year = year
-                                                year = int(year) - int(season) + 1
-                                            # rename if there is chinese
-                                            cn_match = re.match(
-                                                r"\[?([\u4e00-\u9fa5]+.*?[\u4e00-\u9fa5]*?)\]? (?![\u4e00-\u9fa5]+)(.+)$",
-                                                name,
-                                            )
-                                            if cn_match:
-                                                if query_flag and not local_record:
-                                                    # query tmdb with chinese or other language
-                                                    for i in range(2):
-                                                        _g = i + 1
-                                                        if is_movie:
-                                                            tmdb_info = tmdb.get_info_from_tmdb(
-                                                                {
-                                                                    "query": cn_match.group(
-                                                                        _g
-                                                                    ),
-                                                                    "year": int(year),
-                                                                },
-                                                                year_deviation=movie_year_deviation,
-                                                            )
-                                                        else:
-                                                            tmdb_info = tmdb.get_info_from_tmdb(
-                                                                {
-                                                                    "query": cn_match.group(
-                                                                        _g
-                                                                    ),
-                                                                    "first_air_date_year": int(
-                                                                        year
-                                                                    ),
-                                                                },
-                                                                year_deviation=tv_year_deviation,
-                                                                season=season,
-                                                                season_year=season_year,
-                                                            )
-                                                        tmdb_name = tmdb_info.get(
-                                                            "tmdb_name"
-                                                        )
-                                                        tmdb_id = tmdb_info.get(
-                                                            "tmdb_id"
-                                                        )
-                                                        year_mismatch = tmdb_info.get(
-                                                            "year_mismatch"
-                                                        )
-                                                        is_anime = tmdb_info.get(
-                                                            "is_anime"
-                                                        )
-                                                        is_documentary = tmdb_info.get(
-                                                            "is_documentary"
-                                                        )
-                                                        is_variety = tmdb_info.get(
-                                                            "is_variety"
-                                                        )
-                                                        is_nc17 = tmdb_info.get(
-                                                            "is_nc17"
-                                                        )
-                                                        if tmdb_name:
-                                                            break
-                                                save_name = (
-                                                    f"[{cn_match.group(1)}] {cn_match.group(2)} ({year})"
-                                                    if not tmdb_name
-                                                    else tmdb_name
-                                                )
-                                            else:
-                                                if query_flag and not local_record:
-                                                    if is_movie:
-                                                        tmdb_info = tmdb.get_info_from_tmdb(
-                                                            {
-                                                                "query": name,
-                                                                "year": int(year),
-                                                            },
-                                                            year_deviation=movie_year_deviation,
-                                                        )
-                                                    else:
-                                                        tmdb_info = tmdb.get_info_from_tmdb(
-                                                            {
-                                                                "query": name,
-                                                                "first_air_date_year": int(
-                                                                    year
-                                                                ),
-                                                            },
-                                                            year_deviation=tv_year_deviation,
-                                                            season=season,
-                                                            season_year=season_year,
-                                                        )
-                                                    tmdb_name = tmdb_info.get(
-                                                        "tmdb_name"
-                                                    )
-                                                    tmdb_id = tmdb_info.get("tmdb_id")
-                                                    year_mismatch = tmdb_info.get(
-                                                        "year_mismatch"
-                                                    )
-                                                    is_anime = tmdb_info.get("is_anime")
-                                                    is_documentary = tmdb_info.get(
-                                                        "is_documentary"
-                                                    )
-                                                    is_variety = tmdb_info.get(
-                                                        "is_variety"
-                                                    )
-                                                    is_nc17 = tmdb_info.get("is_nc17")
-                                                    save_name = (
-                                                        name + " " + f"({year})"
-                                                        if not tmdb_name
-                                                        else tmdb_name
-                                                    )
-
-                                        # 种子名里没有年份:不做年份过滤(拿假年份过滤
-                                        # 只会把正确结果滤掉),直接按标题查;命中后
-                                        # year_mismatch=True,由下面统一强制人工确认
-                                        elif query_flag and not local_record:
-                                            tmdb_info = tmdb.get_info_from_tmdb(
-                                                {"query": clean_title_for_query(name)},
-                                                season=season,
-                                                year_known=False,
-                                            )
-                                            tmdb_name = tmdb_info.get("tmdb_name")
-                                            tmdb_id = tmdb_info.get("tmdb_id")
-                                            year_mismatch = tmdb_info.get(
-                                                "year_mismatch"
-                                            )
-                                            is_anime = tmdb_info.get("is_anime")
-                                            is_documentary = tmdb_info.get(
-                                                "is_documentary"
-                                            )
-                                            is_variety = tmdb_info.get("is_variety")
-                                            is_nc17 = tmdb_info.get("is_nc17")
-                                            save_name = tmdb_name or name
+                                    queried = query_tmdb_by_name(
+                                        tmdb=tmdb,
+                                        torrent=torrent,
+                                        category=category,
+                                        name=name,
+                                        season=season,
+                                        query_flag=query_flag,
+                                        is_movie=is_movie,
+                                        local_record=local_record,
+                                        year_known=year_known,
+                                        year_tag=year_tag,
+                                        tmdb_name=tmdb_name,
+                                        tmdb_id=tmdb_id,
+                                        year=year,
+                                        year_mismatch=year_mismatch,
+                                        is_anime=is_anime,
+                                        is_documentary=is_documentary,
+                                        is_variety=is_variety,
+                                        is_nc17=is_nc17,
+                                        save_name=save_name,
+                                    )
+                                    tmdb_name = queried.tmdb_name
+                                    tmdb_id = queried.tmdb_id
+                                    year = queried.year
+                                    year_mismatch = queried.year_mismatch
+                                    is_anime = queried.is_anime
+                                    is_documentary = queried.is_documentary
+                                    is_variety = queried.is_variety
+                                    is_nc17 = queried.is_nc17
+                                    save_name = queried.save_name
 
                                 # tmdb_id 来自"仅按标题"的兜底匹配(年份对不上或种子名里
                                 # 没有年份):可能是错误的剧集/电影,因此即使季数/集数校验

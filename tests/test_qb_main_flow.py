@@ -179,6 +179,117 @@ class TestHappyPath:
             "GD-TVShows2:/Inbox/TVShows/The Long Season (2023) {tmdb-205715}/Season 01"
         ]
 
+    def test_bracketed_anime_name_uses_anitopy_title(self, api, run_main):
+        """方括号动漫名:用 anitopy 解析出的标题查,而不是整串种子名
+
+        anitopy 给出 ``Black Butler``;而普通分支的正则从
+        ``[Airota&VCB-Studio] Black Butler S04 [2024][1080p]`` 里截不出标题
+        (年份前面是 ``[`` 不是分隔符),会拿整串去查 -> 查不到 -> Renaming failed。
+        """
+        api.tv_search["Black Butler"] = [tv_result(50712, "Black Butler")]
+        api.tv_details["50712"] = tv_details(
+            name="Black Butler",
+            original_name="Black Butler",
+            first_air_date="2008-10-02",
+            seasons=[season_entry(4, "2024-04-13", 11)],
+        )
+
+        result = run_main(
+            FakeTorrent(
+                "[Airota&VCB-Studio] Black Butler S04 [2024][1080p]",
+                category="Anime",
+            )
+        )
+
+        assert result.exceptions == []
+        assert result.upload_dests == [
+            "GD-Anime:/Inbox/Anime/Black Butler (2008) {tmdb-50712}/Season 04"
+        ]
+
+    def test_anime_queries_full_anitopy_title_without_splitting(self, api, run_main):
+        """动漫分支不做中文/原名拆分,直接用 anitopy 的完整标题查
+
+        普通分支会把 ``葬送的芙莉莲 Frieren`` 拆成中文部分和原名部分各试一次;
+        动漫分支不拆。这里锁住"查的是完整标题"这个行为。
+        """
+        api.tv_search["葬送的芙莉莲 Frieren"] = [
+            tv_result(209867, "葬送的芙莉莲 Frieren")
+        ]
+        api.tv_details["209867"] = tv_details(
+            name="葬送的芙莉莲 Frieren",
+            original_name="Sousou no Frieren",
+            first_air_date="2023-09-29",
+            seasons=[season_entry(1, "2023-09-29", 28)],
+        )
+
+        result = run_main(
+            FakeTorrent(
+                "[Lilith-Raws] 葬送的芙莉莲 Frieren S01 [2023][1080p]",
+                category="Anime",
+            )
+        )
+
+        assert result.exceptions == []
+        queried = [call["query"] for call in api.tv_search_calls]
+        assert "葬送的芙莉莲 Frieren" in queried
+        # 没有被拆成两段
+        assert "葬送的芙莉莲" not in queried
+        assert "Frieren" not in queried
+
+    def test_anime_bracketed_season_is_not_detected(self, api, run_main):
+        """``[04]`` 这种写法 anitopy 不给 anime_season:季数为空 -> Renaming failed
+
+        既有行为:剧集没有季数时不自动上传(见 tests/test_parse_torrent_name.py
+        里对 ``season is None`` 的说明)。
+        """
+        api.tv_search["Black Butler"] = [tv_result(50712, "Black Butler")]
+        api.tv_details["50712"] = tv_details(
+            name="Black Butler",
+            original_name="Black Butler",
+            first_air_date="2008-10-02",
+            seasons=[season_entry(4, "2024-04-13", 11)],
+        )
+
+        result = run_main(
+            FakeTorrent(
+                "[Airota&VCB-Studio] Black Butler [04][2024][1080p]",
+                category="Anime",
+            )
+        )
+
+        assert result.exceptions == []
+        assert result.uploads == []
+        assert "处理失败 1" in result.tg_texts[0]
+
+    def test_chinese_name_falls_back_to_original_title(self, api, run_main):
+        """中文名查不到时,再拿原名查一次
+
+        普通分支对中文名种子会试两次:先试中文部分,再试原名部分。
+        """
+        # 中文名查不到
+        api.tv_search["漫长的季节"] = []
+        # 原名能查到
+        api.tv_search["The Long Season"] = [tv_result(205715, "The Long Season")]
+        api.tv_details["205715"] = tv_details(
+            name="The Long Season",
+            original_name="The Long Season",
+            first_air_date="2023-04-22",
+            seasons=[season_entry(1, "2023-04-22", 12)],
+        )
+
+        result = run_main(
+            FakeTorrent("漫长的季节.The.Long.Season.S01.2023.1080p.WEB-DL")
+        )
+
+        assert result.exceptions == []
+        assert result.upload_dests == [
+            "GD-TVShows2:/Inbox/TVShows/The Long Season (2023) {tmdb-205715}/Season 01"
+        ]
+        # 两次查询都发出去了(第一次带年份,所以只比对 query 字段)
+        queried = [call["query"] for call in api.tv_search_calls]
+        assert "漫长的季节" in queried
+        assert "The Long Season" in queried
+
     def test_anime_uses_anime_library(self, api, run_main):
         """Anime 分类:用 GD-Anime,media_type=anime"""
         api.tv_search["Black Butler"] = [tv_result(50712, "Black Butler")]
