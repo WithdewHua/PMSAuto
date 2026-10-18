@@ -20,13 +20,15 @@
 
 ### 已有测试
 
-目前只有 `src/tmdb.py` 有单测（用户明确要求写的）：
+目前 `src/tmdb.py` 与 `src/qb_rclone_auto_upload.py` 有单测(用户明确要求写的):
 
 ```
 tests/
-  conftest.py     fixture: api / tmdb / movie_tmdb / cache / module
-  tmdb_fakes.py   tmdbv3api 替身 + TMDB 响应构造助手
-  test_tmdb.py    用例
+  conftest.py                     fixture: api / tmdb / movie_tmdb / cache / module / run_main
+  tmdb_fakes.py                   tmdbv3api 替身 + TMDB 响应构造助手
+  qb_fakes.py                     qBittorrent/torrent 替身 + 跑一轮 main() 的 harness
+  test_tmdb.py                    src/tmdb.py 的用例
+  test_qb_rclone_auto_upload.py   src/qb_rclone_auto_upload.py 的用例
 ```
 
 运行：
@@ -35,6 +37,20 @@ tests/
 uv run pytest                                # 或 .venv/bin/python -m pytest
 uv run pytest tests/test_tmdb.py -k seasons  # 只跑部分用例
 ```
+
+写 `main()` 相关的用例时用 `run_main` fixture（定义在 conftest，实现见 `qb_fakes.py`）：
+
+```python
+def test_xxx(api, run_main):
+    api.tv_search["Fargo"] = [tv_result(60622, "Fargo")]
+    result = run_main(FakeTorrent("Fargo.S02.2020.1080p.WEB-DL"))
+    assert result.tagged_tags == [["T60622", "S02", "need_confirm"]]
+    assert result.uploads == []
+```
+
+它替换了 qBittorrent 客户端、rclone、TG、`time.sleep`（跳出 `while True`），
+并捕获 `main()` 内部吞掉的异常（断言 `result.exceptions == []`，否则"用例通过"
+可能只是循环被打断了）。
 
 ### 写测试时的硬性要求
 
@@ -50,7 +66,9 @@ uv run pytest tests/test_tmdb.py -k seasons  # 只跑部分用例
 5. **断言调用行为**，不只是返回值：`api.tv_search_calls` / `api.tv_details_calls` /
    `api.core.cache_clear_calls`。很多 bug 是「查了但参数不对」，只看返回值会漏掉。
 6. **自查测试是否有效**：写完做一次变异测试 —— 手工回退刚改的逻辑，确认测试会失败。
-   只跑绿不算数。
+   只跑绿不算数。**注意先清 `__pycache__`**：等长改动（如 `> 1` 改成 `> 0`）
+   且与上次编译同秒时，`.pyc` 的 `(mtime, size)` 校验会命中，Python 会继续用旧
+   字节码，变异测试就会撒谎。
 7. 提交前跑 `pre-commit run --files <改动文件>`。
 
 ## 部署说明
