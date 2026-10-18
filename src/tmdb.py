@@ -11,7 +11,7 @@ from src.http_session import get_http_session
 from src.log import logger
 from src.settings import DATA_DIR, LOG_LEVEL, TMDB_API_KEY
 from src.sqlite_cache import SQLiteCache
-from src.utils import is_filename_length_gt_255, to_int
+from src.utils import is_filename_length_gt_255, split_aka_titles, to_int
 
 DATA_PATH = Path(DATA_DIR)
 
@@ -340,6 +340,50 @@ class TMDB:
         return tmdb_id
 
     def get_info_from_tmdb(
+        self,
+        query_dict: dict,
+        year_deviation: int = 0,
+        season: str = "",
+        season_year: str = "",
+        year_known: bool = True,
+    ) -> dict:
+        """按标题查询 TMDB,标题里带 aka 时逐个候选标题尝试
+
+        种子名里常把国际名和原名用 aka 连起来(如
+        ``Colony.AKA.Gunche.2026.REPACK.2160p...``),整串拿去查 TMDB 查不到,
+        但拆开后的 ``Gunche`` 能查到。因此这里把标题拆成候选列表逐个查询。
+
+        候选结果的选择顺序:先返回**年份校验通过**的结果;只有当所有候选都只能
+        靠"仅按标题"兜底匹配时才返回第一个兜底结果(带 ``year_mismatch=True``,
+        调用方会强制人工确认)。这样别名里只要有一个能干净匹配上,就不会被另一个
+        只能兜底匹配的候选抢走。
+
+        标题里没有 aka 时只查一次,行为与拆分前完全一致。
+
+        其余参数见 :meth:`_get_info_from_tmdb_single`。
+        """
+        candidates = split_aka_titles(query_dict["query"])
+        if len(candidates) > 1:
+            logger.info(f"Title has aka, trying candidates: {candidates}")
+
+        fallback = {}
+        for candidate in candidates:
+            tmdb_info = self._get_info_from_tmdb_single(
+                {**query_dict, "query": candidate},
+                year_deviation=year_deviation,
+                season=season,
+                season_year=season_year,
+                year_known=year_known,
+            )
+            if not tmdb_info:
+                continue
+            if not tmdb_info.get("year_mismatch"):
+                return tmdb_info
+            if not fallback:
+                fallback = tmdb_info
+        return fallback
+
+    def _get_info_from_tmdb_single(
         self,
         query_dict: dict,
         year_deviation: int = 0,

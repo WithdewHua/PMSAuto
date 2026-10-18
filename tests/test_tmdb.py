@@ -710,6 +710,167 @@ class TestGetInfoFromTmdb:
 
 
 # ---------------------------------------------------------------------------
+# get_info_from_tmdb:标题里带 aka 时的候选拆分
+# ---------------------------------------------------------------------------
+
+
+class TestGetInfoFromTmdbAka:
+    """种子名把国际名和原名用 aka 连起来时,要拆开逐个查
+
+    真实例子:``Colony.AKA.Gunche.2026.REPACK.2160p...``。整串查 TMDB 无结果,
+    但拆出的 ``Gunche`` 能查到电影 ``군체``(tmdb-1375646)。
+    """
+
+    def test_no_aka_queries_only_once(self, api, movie_tmdb):
+        """没有 aka 时不能多出任何一次查询(行为与拆分前完全一致)"""
+        api.movie_search["Inception"] = [movie_result(27205, "Inception")]
+        api.movie_details["27205"] = movie_details()
+
+        movie_tmdb.get_info_from_tmdb({"query": "Inception", "year": 2010})
+
+        assert api.movie_search_calls == [{"query": "Inception", "year": 2010}]
+
+    def test_falls_through_to_second_candidate(self, api, movie_tmdb):
+        """第一个候选查不到时用第二个候选查到结果"""
+        api.movie_search["Colony AKA Gunche"] = []
+        api.movie_search["Colony"] = []
+        api.movie_search["Gunche"] = [
+            movie_result(
+                1375646, "群体", original_title="군체", release_date="2026-05-21"
+            )
+        ]
+        api.movie_details["1375646"] = movie_details(
+            title="群体", original_title="군체", release_date="2026-05-21"
+        )
+
+        info = movie_tmdb.get_info_from_tmdb(
+            {"query": "Colony AKA Gunche", "year": 2026}
+        )
+
+        assert info["tmdb_id"] == "1375646"
+        assert info["year_mismatch"] is False
+        # 候选按原顺序逐个尝试;每个候选失败后还会做一次"仅按标题"的兜底查询
+        assert [call["query"] for call in api.movie_search_calls] == [
+            "Colony AKA Gunche",
+            "Colony AKA Gunche",  # 仅按标题兜底
+            "Colony",
+            "Colony",  # 仅按标题兜底
+            "Gunche",
+        ]
+        # 每个候选的年份搜索都带上了原始年份条件(仅按标题的兜底查询不带年份)
+        assert [call.get("year") for call in api.movie_search_calls] == [
+            2026,
+            None,
+            2026,
+            None,
+            2026,
+        ]
+
+    def test_clean_match_wins_over_year_mismatch(self, api, tmdb):
+        """一个候选只能靠标题兜底、另一个能干净匹配时,采用干净匹配的
+
+        否则别名里的第一个候选会把整个查询拖进人工确认流程。
+        """
+        api.tv_search["Colony AKA Gunche"] = []
+        # Colony:带年份搜不到,只能靠"仅按标题"兜底 -> year_mismatch=True
+        api.tv_search["Colony"] = lambda params: (
+            [tv_result(62858, "Colony", first_air_date="2016-01-14")]
+            if params.get("first_air_date_year") is None
+            else []
+        )
+        api.tv_details["62858"] = tv_details(name="Colony", first_air_date="2016-01-14")
+        # Gunche:带年份就能搜到 -> 干净匹配
+        api.tv_search["Gunche"] = [
+            tv_result(1375646, "군체", first_air_date="2026-05-21")
+        ]
+        api.tv_details["1375646"] = tv_details(name="군체", first_air_date="2026-05-21")
+
+        info = tmdb.get_info_from_tmdb(
+            {"query": "Colony AKA Gunche", "first_air_date_year": 2026}
+        )
+
+        assert info["tmdb_id"] == "1375646"
+        assert info["year_mismatch"] is False
+
+    def test_returns_first_year_mismatch_when_no_clean_match(self, api, tmdb):
+        """所有候选都只能兜底匹配时,返回第一个兜底结果(交给人工确认)"""
+        api.tv_search["Colony AKA Gunche"] = []
+        api.tv_search["Colony"] = lambda params: (
+            [tv_result(62858, "Colony")]
+            if params.get("first_air_date_year") is None
+            else []
+        )
+        api.tv_details["62858"] = tv_details(name="Colony")
+        api.tv_search["Gunche"] = lambda params: (
+            [tv_result(77777, "Gunche")]
+            if params.get("first_air_date_year") is None
+            else []
+        )
+        api.tv_details["77777"] = tv_details(name="Gunche")
+
+        info = tmdb.get_info_from_tmdb(
+            {"query": "Colony AKA Gunche", "first_air_date_year": 2026}
+        )
+
+        assert info["tmdb_id"] == "62858"
+        assert info["year_mismatch"] is True
+
+    def test_returns_empty_when_no_candidate_matches(self, api, tmdb):
+        api.tv_search["Colony AKA Gunche"] = []
+        api.tv_search["Colony"] = []
+        api.tv_search["Gunche"] = []
+
+        info = tmdb.get_info_from_tmdb(
+            {"query": "Colony AKA Gunche", "first_air_date_year": 2026}
+        )
+
+        assert info == {}
+
+    def test_aka_without_year_uses_title_only_lookup(self, api, tmdb):
+        """种子名没有年份时,每个候选都走"仅按标题"查询"""
+        api.tv_search["Colony AKA Gunche"] = []
+        api.tv_search["Colony"] = []
+        api.tv_search["Gunche"] = [tv_result(1375646, "군체")]
+        api.tv_details["1375646"] = tv_details(name="군체")
+
+        info = tmdb.get_info_from_tmdb({"query": "Colony AKA Gunche"}, year_known=False)
+
+        assert info["tmdb_id"] == "1375646"
+        assert info["year_mismatch"] is True
+        assert api.tv_search_calls == [
+            {"query": "Colony AKA Gunche"},
+            {"query": "Colony"},
+            {"query": "Gunche"},
+        ]
+
+    def test_aka_multi_season_checks_each_candidate_by_season(self, api, tmdb):
+        """多季剧集:按季播出年份校验要对每个候选标题各自做一次"""
+        api.tv_search["Fargo AKA Kolonie"] = []
+        api.tv_search["Fargo"] = [
+            tv_result(60622, "Fargo", first_air_date="2014-04-15")
+        ]
+        api.tv_details["60622"] = tv_details(
+            seasons=[season_entry(5, "2023-11-21", 10)]
+        )
+
+        info = tmdb.get_info_from_tmdb(
+            {"query": "Fargo AKA Kolonie", "first_air_date_year": 2019},
+            season="05",
+            season_year="2023",
+        )
+
+        assert info["tmdb_id"] == "60622"
+        assert info["year_mismatch"] is False
+        # 第一个候选按季校验 + 年份搜索 + 标题兜底全失败,第二个候选按季校验命中
+        assert [call["query"] for call in api.tv_search_calls] == [
+            "Fargo AKA Kolonie",
+            "Fargo AKA Kolonie",
+            "Fargo AKA Kolonie",
+            "Fargo",
+        ]
+
+
+# ---------------------------------------------------------------------------
 # get_info_from_tmdb_by_id
 # ---------------------------------------------------------------------------
 

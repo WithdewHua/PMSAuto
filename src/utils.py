@@ -31,6 +31,38 @@ def to_int(value, default=0) -> int:
         return default
 
 
+# 种子名里用 aka 连接多个标题(如 "Colony AKA Gunche")。前后都要求不是
+# 字母/数字,避免把 Nakamura / Akashic 这类词里的 aka 当成分隔符。
+AKA_SEPARATOR_RE = re.compile(r"(?i)(?<![a-z0-9])a\.?\s*k\.?\s*a\.?(?![a-z0-9])")
+
+
+def split_aka_titles(title: str) -> list[str]:
+    """把 "A AKA B" 这类别名拼接的标题拆成候选标题列表
+
+    种子名里常把国际名和原名用 aka 连起来(如 ``Colony.AKA.Gunche.2026``),
+    整串拿去查 TMDB 必然查不到,需要拆开逐个查。
+
+    返回的列表**第一项固定是原始标题**(拆分结果去重后追加在后面),这样
+    标题里本来就带 aka 的情况行为不变,没有 aka 时也只返回原始标题一项。
+
+    例:
+        ``"Colony AKA Gunche"`` -> ``["Colony AKA Gunche", "Colony", "Gunche"]``
+        ``"Nakamura"`` -> ``["Nakamura"]``
+        ``"AKA"`` -> ``["AKA"]``(拆出来是空串,忽略)
+    """
+    original = str(title or "").strip()
+    if not original or not AKA_SEPARATOR_RE.search(original):
+        return [original] if original else []
+
+    candidates = [original]
+    for part in AKA_SEPARATOR_RE.split(original):
+        # 分隔符两侧可能残留点/下划线/空格等连接符
+        cleaned = re.sub(r"[\s._]+", " ", part.strip(" ._-/\\")).strip()
+        if cleaned and cleaned not in candidates:
+            candidates.append(cleaned)
+    return candidates
+
+
 # BOT
 TG_BOT_MSG = f"https://api.telegram.org/bot{TG_API_KEY}/sendMessage"
 # TG_BOT_PIC = f'https://api.telegram.org/bot{API_KEY}/sendPhoto'
