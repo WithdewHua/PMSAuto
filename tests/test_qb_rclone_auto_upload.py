@@ -7,17 +7,16 @@
 - ``main()``:年份对不上时的 need_confirm 流程(打标 + 不上传)
 """
 
-import datetime
-
 import pytest
 from qb_fakes import FakeTorrent
 
 from src.qb_rclone_auto_upload import (
     check_tv_season_mismatch,
+    clean_title_for_query,
     get_max_episode_number,
     get_year_from_torrent_name,
 )
-from tmdb_fakes import season_entry, tv_details, tv_result
+from tmdb_fakes import movie_details, movie_result, season_entry, tv_details, tv_result
 
 
 def _video_files(count, prefix="E", suffix=".mkv", priority=1):
@@ -78,6 +77,35 @@ class TestGetYearFromTorrentName:
     )
     def test_ignores_resolution_like_numbers(self, name):
         assert get_year_from_torrent_name(name) == ""
+
+
+class TestCleanTitleForQuery:
+    """没有年份时从种子名截出的标题要整理后才能查 TMDB
+
+    注意:只影响查询,不能改动 name 本身(name 参与 media_info_match_key)。
+    """
+
+    @pytest.mark.parametrize(
+        "name, expected",
+        [
+            ("Black.Butler", "Black Butler"),
+            ("Black.Butler.S01", "Black Butler"),
+            ("Uzaki.chan.Wants.to.Play.Double.S02", "Uzaki chan Wants to Play Double"),
+            ("25.Years.of.You.S01", "25 Years of You"),
+            ("30.Rock.S01", "30 Rock"),
+            ("Black Butler", "Black Butler"),
+            ("Black_Butler_S01", "Black Butler"),
+            ("  Black  Butler  ", "Black Butler"),
+            ("", ""),
+            (None, ""),
+        ],
+    )
+    def test_cleans_title(self, name, expected):
+        assert clean_title_for_query(name) == expected
+
+    def test_does_not_strip_year_like_suffix(self):
+        """不能把标题里的数字误当季数去掉"""
+        assert clean_title_for_query("Show.2024") == "Show 2024"
 
 
 # ---------------------------------------------------------------------------
@@ -357,6 +385,100 @@ class TestMainYearMismatch:
         assert result.tg_texts == []
 
 
+class TestMainNoYearInName:
+    """种子名里没有年份时(所有分类):不做年份过滤,按标题查 + 强制人工确认
+
+    非动漫分支原本在没匹配到年份时**根本不查 TMDB**,直接 Renaming failed
+    (代码里原本留了 `todo: 未匹配到年份时,也进行一次匹配查询`)。
+    """
+
+    def test_tvshow_without_year_needs_confirm(self, api, run_main):
+        api.tv_search["Black Butler"] = [tv_result(50712, "Black Butler")]
+        api.tv_details["50712"] = tv_details(
+            name="Black Butler",
+            original_name="Black Butler",
+            first_air_date="2008-10-02",
+            seasons=[season_entry(1, "2008-10-02", 24)],
+        )
+
+        # 没有年份,也没有 Sxx 季数
+        result = run_main(FakeTorrent("Black.Butler.1080p.BluRay.mkv"))
+
+        assert result.exceptions == []
+        assert result.tagged_tags == [["T50712", "need_confirm"]]
+        assert result.uploads == []
+        assert any("没有年份" in text for text in result.tg_texts)
+
+    def test_tvshow_without_year_but_with_season(self, api, run_main):
+        """有 Sxx 但没有年份:季数标签要带上,便于人工确认"""
+        api.tv_search["Black Butler"] = [tv_result(50712, "Black Butler")]
+        api.tv_details["50712"] = tv_details(
+            name="Black Butler",
+            original_name="Black Butler",
+            first_air_date="2008-10-02",
+            seasons=[season_entry(1, "2008-10-02", 24)],
+        )
+
+        result = run_main(FakeTorrent("Black.Butler.S01.1080p.BluRay.mkv"))
+
+        assert result.exceptions == []
+        assert result.tagged_tags == [["T50712", "S01", "need_confirm"]]
+        assert result.uploads == []
+
+    def test_movie_without_year_needs_confirm(self, api, run_main):
+        api.movie_search["Inception"] = [movie_result(27205, "Inception")]
+        api.movie_details["27205"] = movie_details()
+
+        result = run_main(FakeTorrent("Inception.1080p.BluRay.mkv", category="Movies"))
+
+        assert result.exceptions == []
+        assert result.tagged_tags == [["T27205", "need_confirm"]]
+        assert result.uploads == []
+
+    def test_without_year_ambiguous_title_still_fails(self, api, run_main):
+        """标题不唯一时仍走 Renaming failed"""
+        api.tv_search["Black Butler"] = [
+            tv_result(50712, "Black Butler"),
+            tv_result(99999, "Black Butler"),
+        ]
+
+        result = run_main(FakeTorrent("Black.Butler.1080p.BluRay.mkv"))
+
+        assert result.exceptions == []
+        assert result.tagged_tags == []
+        assert result.uploads == []
+        assert any("Renaming" in text for text in result.tg_texts)
+
+    def test_without_year_not_found_still_fails(self, api, run_main):
+        api.tv_search["Nope"] = []
+
+        result = run_main(FakeTorrent("Nope.1080p.BluRay.mkv"))
+
+        assert result.exceptions == []
+        assert result.tagged_tags == []
+        assert result.uploads == []
+
+    def test_confirmed_no_year_torrent_uploads(self, api, run_main):
+        """人工确认后正常上传"""
+        api.tv_search["Black Butler"] = [tv_result(50712, "Black Butler")]
+        api.tv_details["50712"] = tv_details(
+            name="Black Butler",
+            original_name="Black Butler",
+            first_air_date="2008-10-02",
+            seasons=[season_entry(1, "2008-10-02", 24)],
+        )
+
+        result = run_main(
+            FakeTorrent("Black.Butler.S01.1080p.BluRay.mkv", tags="A-test, T50712, S01")
+        )
+
+        assert result.exceptions == []
+        assert result.upload_dests == [
+            "GD-TVShows2:/Inbox/TVShows/Black Butler (2008) {tmdb-50712}/Season 01"
+        ]
+        assert result.tagged_tags == [["up_done"]]
+
+
 class TestMainAnimeYearExtraction:
     """anitopy 拿不到年份时用正则兜底,否则多季动漫无法按季播出年份匹配
 
@@ -412,13 +534,12 @@ class TestMainAnimeYearExtraction:
         # 按季校验:不带年份搜索一次(命中 S05 的播出年 2025)
         assert api.tv_search_calls == [{"query": "Black Butler"}]
 
-    def test_anime_without_year_defaults_to_current_year(self, api, run_main):
-        """种子名里没有年份时以今天为默认年份(anitopy 与正则都取不到)"""
-        api.tv_search["Black Butler"] = lambda params: (
-            [tv_result(50712, "Black Butler")]
-            if params.get("first_air_date_year") == datetime.date.today().year
-            else []
-        )
+    def test_anime_without_year_needs_confirm(self, api, run_main):
+        """种子名里没有年份时不做年份过滤,直接按标题查并强制人工确认
+
+        拿一个假年份(今天)去过滤只会把正确结果滤掉,所以此时不传年份。
+        """
+        api.tv_search["Black Butler"] = [tv_result(50712, "Black Butler")]
         api.tv_details["50712"] = tv_details(
             name="Black Butler",
             original_name="Black Butler",
@@ -431,9 +552,11 @@ class TestMainAnimeYearExtraction:
         )
 
         assert result.exceptions == []
-        assert result.upload_dests == [
-            "GD-Anime:/Inbox/Anime/Black Butler (2008) {tmdb-50712}/Season 01"
-        ]
+        assert result.tagged_tags == [["T50712", "S01", "need_confirm"]]
+        assert result.uploads == []
+        assert any("没有年份" in text for text in result.tg_texts)
+        # 只发生一次不带年份的搜索
+        assert api.tv_search_calls == [{"query": "Black Butler"}]
 
     def test_anime_without_year_in_name_still_queries(self, api, run_main):
         """种子名里没有年份时退化成今天,不会崩(只是可能匹配不上)"""

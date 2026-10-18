@@ -345,12 +345,17 @@ class TMDB:
         year_deviation: int = 0,
         season: str = "",
         season_year: str = "",
+        year_known: bool = True,
     ) -> dict:
         """Get TV/Movie name from tmdb
 
         season/season_year 仅用于电视剧:season 为季数,season_year 为种子名中的年份
         (通常就是该季的播出年份)。多季剧集各季播出年份可能相差很大,用首播年份推算
         会查不到结果,因此先用不带年份的搜索,再用对应季数的播出年份校验。
+
+        ``year_known=False`` 表示种子名里没有年份信息:此时不做任何年份过滤
+        (拿一个假年份去过滤只会把正确结果滤掉),直接按标题查,并标记
+        ``year_mismatch`` 交给调用方强制人工确认。
         """
         query_title = query_dict["query"]
         query_year = (
@@ -361,25 +366,30 @@ class TMDB:
 
         tmdb_id = ""
         year_mismatch = False
-        # 多季剧集:先不带年份搜索,再按对应季数的播出年份校验
-        # (第 1 季的推算年份就是种子名中的年份,不需要额外校验)
-        check_by_season = (
-            not self.is_movie and to_int(season) > 1 and to_int(season_year) > 0
-        )
-        if check_by_season:
-            tmdb_id = self.get_tv_id_by_season(
-                query_title, to_int(season), to_int(season_year)
-            )
-        # 未匹配到,再按(推算的)首播年份搜索
-        if not tmdb_id:
-            tmdb_id = self.search_tmdb_id(query_title, query_year, year_deviation)
-        # 年份对不上时的兜底:仅按标题匹配,且只在能唯一定位时采用。剧集(含单季)
-        # 与电影都可能出现年份对不上的情况,因此都兜底。这样拿到的 tmdb_id 可能是
-        # 错误的剧集/电影,因此标记 year_mismatch 交给调用方强制人工确认,
-        # 绝不能据此自动上传到可能错误的目录。
-        if not tmdb_id:
+        if not year_known:
+            # 没有年份信息:直接按标题查,标记 year_mismatch 交给调用方人工确认
             tmdb_id = self.get_id_by_title_only(query_title)
             year_mismatch = bool(tmdb_id)
+        else:
+            # 多季剧集:先不带年份搜索,再按对应季数的播出年份校验
+            # (第 1 季的推算年份就是种子名中的年份,不需要额外校验)
+            check_by_season = (
+                not self.is_movie and to_int(season) > 1 and to_int(season_year) > 0
+            )
+            if check_by_season:
+                tmdb_id = self.get_tv_id_by_season(
+                    query_title, to_int(season), to_int(season_year)
+                )
+            # 未匹配到,再按(推算的)首播年份搜索
+            if not tmdb_id:
+                tmdb_id = self.search_tmdb_id(query_title, query_year, year_deviation)
+            # 年份对不上时的兜底:仅按标题匹配,且只在能唯一定位时采用。剧集(含单季)
+            # 与电影都可能出现年份对不上的情况,因此都兜底。这样拿到的 tmdb_id 可能是
+            # 错误的剧集/电影,因此标记 year_mismatch 交给调用方强制人工确认,
+            # 绝不能据此自动上传到可能错误的目录。
+            if not tmdb_id:
+                tmdb_id = self.get_id_by_title_only(query_title)
+                year_mismatch = bool(tmdb_id)
 
         if not tmdb_id:
             logger.error(f"Failed to get tmdb_id for {query_title}")

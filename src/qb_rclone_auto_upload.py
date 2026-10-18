@@ -94,6 +94,21 @@ def get_year_from_torrent_name(name: str) -> str:
     return match.group(1) if match else ""
 
 
+def clean_title_for_query(name: str) -> str:
+    """把从种子名里截出的标题整理成可以拿去查 TMDB 的形式
+
+    非动漫分支在没有年份时只能从种子名里截标题,会得到 ``Black.Butler.S01``
+    这种形式:点分隔 + 结尾带季数标记,直接查 TMDB 匹配不上。季数已经单独作为
+    ``season`` 传给查询,所以这里把结尾的季数标记去掉。
+
+    注意:只能用于查询,不能改动 ``name`` 本身 —— ``name`` 参与
+    ``media_info_match_key`` 的拼接,改了会让已有记录失配。
+    """
+    # 去掉结尾的季数标记(与匹配到年份的分支保持一致)
+    cleaned = re.sub(r"[\s._][sS]\d{1,2}[\s._]?$", " ", name or "")
+    return re.sub(r"[\s._]+", " ", cleaned).strip()
+
+
 def get_max_episode_number(torrent, is_anime=False) -> int:
     """解析种子中视频文件名里的最大集号,解析不到时返回 0"""
     max_episode = 0
@@ -322,8 +337,10 @@ def main(src_dir=""):
                         query_flag = not re.search(r"NSFW|Music|Hentai", category)
                         is_anime = bool(re.search(r"Anime", category))
                         is_documentary, is_variety = False, False
-                        # tmdb_id 是否来自"仅按标题"的兜底匹配(年份对不上)
+                        # tmdb_id 是否来自"仅按标题"的兜底匹配(年份对不上/无年份)
                         year_mismatch = False
+                        # 种子名里是否解析出了年份(没有年份时不做年份过滤)
+                        year_known = True
                         if "no_query" in tags:
                             query_flag = False
 
@@ -341,6 +358,8 @@ def main(src_dir=""):
                                 "anime_year"
                             ) or get_year_from_torrent_name(torrent.name)
                             year = parsed_year or date.today().year
+                            # 没有年份信息时不拿默认年份去过滤
+                            year_known = bool(parsed_year)
                             season = parse_rslt.get("anime_season")
                             release_group = parse_rslt.get("release_group")
                         else:
@@ -351,7 +370,8 @@ def main(src_dir=""):
                             # not matched
                             if not torrent_name_match:
                                 year = ""
-                                # todo: 未匹配到年份时,也进行一次匹配查询
+                                # 种子名里没有年份信息:后面不做年份过滤,直接按标题查
+                                year_known = False
                                 try:
                                     name = re.search(
                                         r"^(.+?)[\s\.](\d{3,4}[Pp])", torrent.name
@@ -610,6 +630,7 @@ def main(src_dir=""):
                                                 year_deviation=tv_year_deviation,
                                                 season=season,
                                                 season_year=season_year,
+                                                year_known=year_known,
                                             )
                                             tmdb_name = tmdb_info.get("tmdb_name")
                                             tmdb_id = tmdb_info.get("tmdb_id")
@@ -741,18 +762,45 @@ def main(src_dir=""):
                                                         else tmdb_name
                                                     )
 
-                                # tmdb_id 来自"仅按标题"的兜底匹配(年份对不上):可能是
-                                # 错误的剧集/电影,因此即使季数/集数校验通过也必须人工确认,
-                                # 绝不能据此自动上传到可能错误的目录
+                                        # 种子名里没有年份:不做年份过滤(拿假年份过滤
+                                        # 只会把正确结果滤掉),直接按标题查;命中后
+                                        # year_mismatch=True,由下面统一强制人工确认
+                                        elif query_flag and not local_record:
+                                            tmdb_info = tmdb.get_info_from_tmdb(
+                                                {"query": clean_title_for_query(name)},
+                                                season=season,
+                                                year_known=False,
+                                            )
+                                            tmdb_name = tmdb_info.get("tmdb_name")
+                                            tmdb_id = tmdb_info.get("tmdb_id")
+                                            year_mismatch = tmdb_info.get(
+                                                "year_mismatch"
+                                            )
+                                            is_anime = tmdb_info.get("is_anime")
+                                            is_documentary = tmdb_info.get(
+                                                "is_documentary"
+                                            )
+                                            is_variety = tmdb_info.get("is_variety")
+                                            is_nc17 = tmdb_info.get("is_nc17")
+                                            save_name = tmdb_name or name
+
+                                # tmdb_id 来自"仅按标题"的兜底匹配(年份对不上或种子名里
+                                # 没有年份):可能是错误的剧集/电影,因此即使季数/集数校验
+                                # 通过也必须人工确认,绝不能据此自动上传到可能错误的目录
                                 if query_flag and year_mismatch and tmdb_id:
                                     confirm_tags = [f"T{tmdb_id}"]
                                     if season:
                                         confirm_tags.append(f"S{str(season).zfill(2)}")
                                     confirm_tags.append(NEED_CONFIRM_TAG)
                                     media_kind = "电影" if is_movie else "剧集"
+                                    reason = (
+                                        "种子名里没有年份,无法校验"
+                                        if not year_known
+                                        else "无法按年份匹配到 TMDB"
+                                    )
                                     logger.warning(
                                         f"{torrent.name}: tmdb_id {tmdb_id} matched by "
-                                        f"title only (year mismatch), tagging "
+                                        f"title only ({reason}), tagging "
                                         f"{', '.join(confirm_tags)} and waiting for "
                                         f"manual confirmation"
                                     )
@@ -763,7 +811,7 @@ def main(src_dir=""):
                                     send_tg_msg(
                                         chat_id=TG_CHAT_ID,
                                         text=(
-                                            f"`{torrent.name}` 无法按年份匹配到 TMDB {media_kind}\n"
+                                            f"`{torrent.name}` {reason} TMDB {media_kind}\n"
                                             f"仅按标题匹配到 `{tmdb_name}` (tmdb-{tmdb_id}),"
                                             f"可能不是同一部\n"
                                             f"已打上 `{', '.join(confirm_tags)}` 标签,"
