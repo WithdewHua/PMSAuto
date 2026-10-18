@@ -78,8 +78,20 @@ VIDEO_FILE_SUFFIXES = (
 )
 # 剧集种子文件名里的集号(如 S01E25 / EP25)
 EPISODE_REGEX = r"[ep](\d{2,4})(?!\d)"
+# 种子名中的年份。要求前后是分隔符,避免匹配到 1920x1080 这类分辨率
+TORRENT_YEAR_REGEX = re.compile(r"(?:^|[\.\s\[\(])((?:19|20)\d{2})(?=[\.\s\]\)]|$)")
 # 季数/集数与 tmdb 不一致时打上的标签,人工确认后手动移除
 NEED_CONFIRM_TAG = "need_confirm"
+
+
+def get_year_from_torrent_name(name: str) -> str:
+    """从种子名中提取年份,提取不到时返回空字符串
+
+    anitopy 只在年份带方括号时(如 ``[2024]``)才给出 ``anime_year``,点分隔的
+    种子名(如 ``Show.S04.2024.1080p``)拿不到,这里用正则兜底。
+    """
+    match = TORRENT_YEAR_REGEX.search(name or "")
+    return match.group(1) if match else ""
 
 
 def get_max_episode_number(torrent, is_anime=False) -> int:
@@ -322,7 +334,13 @@ def main(src_dir=""):
                         if re.search(r"Anime", category):
                             parse_rslt = anitopy.parse(torrent.name)
                             name = parse_rslt.get("anime_title")
-                            year = parse_rslt.get("anime_year", date.today().year)
+                            # anitopy 只在年份带方括号时才给 anime_year,点分隔的种子名
+                            # 拿不到;不兜底的话 year 会退化成今天,多季剧集就无法按
+                            # 季播出年份匹配(实测 Black Butler S04 2024 / Uzaki S02 2022)
+                            parsed_year = parse_rslt.get(
+                                "anime_year"
+                            ) or get_year_from_torrent_name(torrent.name)
+                            year = parsed_year or date.today().year
                             season = parse_rslt.get("anime_season")
                             release_group = parse_rslt.get("release_group")
                         else:
@@ -580,7 +598,7 @@ def main(src_dir=""):
                                         season_year = ""
                                         # S00(特别篇)/S01 的年份不需要推算,只有多季剧集才需要
                                         if not year_tag and season and int(season) > 1:
-                                            if parse_rslt.get("anime_year"):
+                                            if parsed_year:
                                                 season_year = year
                                             year = int(year) - int(season) + 1
                                         if not local_record:
@@ -724,14 +742,14 @@ def main(src_dir=""):
                                                     )
 
                                 # tmdb_id 来自"仅按标题"的兜底匹配(年份对不上):可能是
-                                # 错误的剧集,因此即使季数/集数校验通过也必须人工确认,
+                                # 错误的剧集/电影,因此即使季数/集数校验通过也必须人工确认,
                                 # 绝不能据此自动上传到可能错误的目录
-                                if query_flag and year_mismatch and tmdb_id and season:
-                                    confirm_tags = [
-                                        f"T{tmdb_id}",
-                                        f"S{str(season).zfill(2)}",
-                                        NEED_CONFIRM_TAG,
-                                    ]
+                                if query_flag and year_mismatch and tmdb_id:
+                                    confirm_tags = [f"T{tmdb_id}"]
+                                    if season:
+                                        confirm_tags.append(f"S{str(season).zfill(2)}")
+                                    confirm_tags.append(NEED_CONFIRM_TAG)
+                                    media_kind = "电影" if is_movie else "剧集"
                                     logger.warning(
                                         f"{torrent.name}: tmdb_id {tmdb_id} matched by "
                                         f"title only (year mismatch), tagging "
@@ -745,9 +763,9 @@ def main(src_dir=""):
                                     send_tg_msg(
                                         chat_id=TG_CHAT_ID,
                                         text=(
-                                            f"`{torrent.name}` 无法按年份匹配到 TMDB 剧集\n"
+                                            f"`{torrent.name}` 无法按年份匹配到 TMDB {media_kind}\n"
                                             f"仅按标题匹配到 `{tmdb_name}` (tmdb-{tmdb_id}),"
-                                            f"可能不是同一部剧\n"
+                                            f"可能不是同一部\n"
                                             f"已打上 `{', '.join(confirm_tags)}` 标签,"
                                             f"确认后请移除 `{NEED_CONFIRM_TAG}`"
                                         ),

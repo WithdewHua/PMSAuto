@@ -77,6 +77,18 @@ def module():
     return tmdb_module
 
 
+@pytest.fixture
+def run_main(monkeypatch, tmp_path):
+    """跑一轮 ``src.qb_rclone_auto_upload.main()`` 的工具(实现见 tests/qb_fakes.py)
+
+    放在 conftest 里而不是测试模块里,是为了避免测试函数参数与导入名同名
+    (ruff F811)。
+    """
+    from qb_fakes import make_run_main
+
+    return make_run_main(monkeypatch, tmp_path)
+
+
 def pytest_configure(config):
     """让临时数据目录在测试结束后自动清理"""
     import atexit

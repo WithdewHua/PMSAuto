@@ -242,16 +242,21 @@ class TMDB:
         )
         return ""
 
-    def get_tv_id_by_title_only(self, query_title: str) -> str:
-        """仅按标题搜索(不带年份),只在结果唯一时返回 tmdb_id
+    def get_id_by_title_only(self, query_title: str) -> str:
+        """仅按标题搜索(不带年份),只在能唯一定位时返回 tmdb_id
 
-        用于年份校验失败后的兜底:此时年份对不上,可能是种子季数标错、也可能是
-        TMDB 数据异常,两种都该人工确认。只有标题唯一时结果才有参考价值;
-        结果不唯一时返回空字符串,由调用方走原有的失败分支。
+        用于年份校验失败后的兜底:此时年份对不上,可能是种子季数/年份标错、
+        也可能是 TMDB 数据异常,两种都该人工确认。判定规则:
+        - 搜索结果只有一条时直接采用(与 search_tmdb_id 的既有约定一致);
+        - 否则要求标题精确匹配(片名或原始片名)且只有一条。
+        无法唯一定位时返回空字符串,由调用方走原有的失败分支。
         """
         query_title = str(query_title).strip()
+        search_func = (
+            self.tmdb_search.movies if self.is_movie else self.tmdb_search.tv_shows
+        )
         try:
-            res = self.tmdb_search.tv_shows({"query": query_title})
+            res = search_func({"query": query_title})
         except Exception as e:
             logger.exception(e)
             return ""
@@ -259,14 +264,25 @@ class TMDB:
         if not res:
             logger.info(f"No result for {query_title} (title only)")
             return ""
-        if len(res) != 1:
+
+        if len(res) == 1:
+            matched = list(res)
+        else:
+            name_key = "title" if self.is_movie else "name"
+            original_key = "original_title" if self.is_movie else "original_name"
+            matched = [
+                rslt
+                for rslt in res
+                if query_title in [rslt.get(name_key), rslt.get(original_key)]
+            ]
+        if len(matched) != 1:
             logger.info(
-                f"{len(res)} candidates for {query_title} (title only), "
+                f"{len(matched)} candidates for {query_title} (title only), "
                 f"not unique, skip fallback"
             )
             return ""
 
-        tmdb_id = str(res[0].id)
+        tmdb_id = str(matched[0].id)
         logger.info(
             f"Got tmdb_id for {query_title} by title only (year not verified): {tmdb_id}"
         )
@@ -357,11 +373,12 @@ class TMDB:
         # 未匹配到,再按(推算的)首播年份搜索
         if not tmdb_id:
             tmdb_id = self.search_tmdb_id(query_title, query_year, year_deviation)
-        # 年份对不上时的兜底:仅按标题匹配,且只在标题唯一时采用。
-        # 这样拿到的 tmdb_id 可能是错误的剧集,因此标记 year_mismatch 交给调用方
-        # 强制人工确认,绝不能据此自动上传到可能错误的目录。
-        if not tmdb_id and check_by_season:
-            tmdb_id = self.get_tv_id_by_title_only(query_title)
+        # 年份对不上时的兜底:仅按标题匹配,且只在能唯一定位时采用。剧集(含单季)
+        # 与电影都可能出现年份对不上的情况,因此都兜底。这样拿到的 tmdb_id 可能是
+        # 错误的剧集/电影,因此标记 year_mismatch 交给调用方强制人工确认,
+        # 绝不能据此自动上传到可能错误的目录。
+        if not tmdb_id:
+            tmdb_id = self.get_id_by_title_only(query_title)
             year_mismatch = bool(tmdb_id)
 
         if not tmdb_id:

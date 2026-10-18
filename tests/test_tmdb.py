@@ -3,8 +3,10 @@
 覆盖范围:
 - ``get_tv_seasons_info`` / ``get_tv_season_air_year``:季信息解析与缓存过期
 - ``get_tv_id_by_season``:不带年份搜索 + 按季播出年份校验
+- ``get_id_by_title_only``:年份对不上时的兜底,只在能唯一定位时采用
 - ``search_tmdb_id``:按标题(可带年份)搜索、year_deviation 回退、异常重试
-- ``get_info_from_tmdb``:季数>1 时优先按季校验,失败回退年份搜索
+- ``get_info_from_tmdb``:季数>1 时优先按季校验,失败回退年份搜索,
+  再失败则按标题兜底并标记 ``year_mismatch``
 - ``get_info_from_tmdb_by_id``:tmdb_name 生成、分类判定、缓存、缺失日期
 - ``get_movie_certification``:分级判定
 - 缓存读写与"缺失日期"异常窗口
@@ -307,6 +309,88 @@ class TestGetTvIdBySeason:
 
 
 # ---------------------------------------------------------------------------
+# get_id_by_title_only
+# ---------------------------------------------------------------------------
+
+
+class TestGetIdByTitleOnly:
+    """年份对不上时的兜底:仅按标题搜索,只在能唯一定位时采用"""
+
+    def test_single_result_is_used(self, api, tmdb):
+        api.tv_search["Fargo"] = [tv_result(60622, "Fargo")]
+
+        assert tmdb.get_id_by_title_only("Fargo") == "60622"
+        # 关键:查询不带年份
+        assert api.tv_search_calls == [{"query": "Fargo"}]
+
+    def test_no_result_returns_empty(self, api, tmdb):
+        api.tv_search["Nope"] = []
+
+        assert tmdb.get_id_by_title_only("Nope") == ""
+
+    def test_unique_exact_match_among_many(self, api, tmdb):
+        """多条结果里只有一条标题精确匹配时仍可采用"""
+        api.tv_search["Fargo"] = [
+            tv_result(111, "Fargo: The Series"),
+            tv_result(60622, "Fargo"),
+            tv_result(222, "Fargo Tales"),
+        ]
+
+        assert tmdb.get_id_by_title_only("Fargo") == "60622"
+
+    def test_multiple_exact_matches_are_ambiguous(self, api, tmdb):
+        api.tv_search["Fargo"] = [
+            tv_result(60622, "Fargo"),
+            tv_result(99999, "Fargo"),
+        ]
+
+        assert tmdb.get_id_by_title_only("Fargo") == ""
+
+    def test_no_exact_match_among_many(self, api, tmdb):
+        """多条结果但都不精确匹配时放弃(避免匹配到错误的剧集)"""
+        api.tv_search["Fargo"] = [
+            tv_result(111, "Fargo: The Series"),
+            tv_result(222, "Fargo Tales"),
+        ]
+
+        assert tmdb.get_id_by_title_only("Fargo") == ""
+
+    def test_original_name_counts_as_match(self, api, tmdb):
+        api.tv_search["Bocchi"] = [
+            tv_result(111, "BOCCHI THE ROCK!", original_name="Bocchi"),
+            tv_result(222, "Bocchi Tales"),
+        ]
+
+        assert tmdb.get_id_by_title_only("Bocchi") == "111"
+
+    def test_movie_uses_movie_search(self, api, movie_tmdb):
+        api.movie_search["Inception"] = [movie_result(27205, "Inception")]
+
+        assert movie_tmdb.get_id_by_title_only("Inception") == "27205"
+        assert api.tv_search_calls == []
+        assert api.movie_search_calls == [{"query": "Inception"}]
+
+    def test_movie_original_title_counts_as_match(self, api, movie_tmdb):
+        api.movie_search["Inception"] = [
+            movie_result(111, "Inception (Remake)", original_title="Inception"),
+            movie_result(222, "Inception Tales"),
+        ]
+
+        assert movie_tmdb.get_id_by_title_only("Inception") == "111"
+
+    def test_search_error_returns_empty(self, api, tmdb):
+        api.tv_search_errors["Fargo"] = RuntimeError("boom")
+
+        assert tmdb.get_id_by_title_only("Fargo") == ""
+
+    def test_title_is_stripped(self, api, tmdb):
+        api.tv_search["Fargo"] = [tv_result(60622, "Fargo")]
+
+        assert tmdb.get_id_by_title_only("Fargo ") == "60622"
+        assert api.tv_search_calls == [{"query": "Fargo"}]
+
+
+# ---------------------------------------------------------------------------
 # search_tmdb_id
 # ---------------------------------------------------------------------------
 
@@ -482,7 +566,9 @@ class TestGetInfoFromTmdb:
     def test_defaults_to_current_year(self, api, tmdb):
         tmdb.get_info_from_tmdb({"query": "Fargo"})
         assert api.tv_search_calls == [
-            {"query": "Fargo", "first_air_date_year": datetime.date.today().year}
+            {"query": "Fargo", "first_air_date_year": datetime.date.today().year},
+            # 年份搜索失败后还会做一次"仅按标题"的兜底查询
+            {"query": "Fargo"},
         ]
 
     def test_returns_empty_when_not_found(self, api, tmdb):
@@ -499,6 +585,128 @@ class TestGetInfoFromTmdb:
 
         assert info["tmdb_id"] == "60622"
         assert info["tmdb_name"] == "Fargo (2014) {tmdb-60622}"
+
+    # -- 年份对不上时的标题兜底 ------------------------------------------
+
+    def test_year_mismatch_multi_season(self, api, tmdb):
+        """TMDB 只有 S01,种子写 S02:按季校验和年份搜索都失败,兜底按标题命中"""
+        api.tv_search["Fargo"] = lambda params: (
+            [tv_result(60622, "Fargo", first_air_date="2014-04-15")]
+            if params.get("first_air_date_year") in (None, 2014)
+            else []
+        )
+        api.tv_details["60622"] = tv_details(
+            first_air_date="2014-04-15",
+            seasons=[season_entry(1, "2014-04-15", 10)],
+        )
+
+        info = tmdb.get_info_from_tmdb(
+            {"query": "Fargo", "first_air_date_year": 2019},
+            season="02",
+            season_year="2020",
+        )
+
+        assert info["tmdb_id"] == "60622"
+        assert info["year_mismatch"] is True
+        # 按季校验 -> 带年份搜索 -> 仅按标题兜底
+        assert api.tv_search_calls == [
+            {"query": "Fargo"},
+            {"query": "Fargo", "first_air_date_year": 2019},
+            {"query": "Fargo"},
+        ]
+
+    def test_year_mismatch_single_season(self, api, tmdb):
+        """单季剧集也可能年份对不上(S01 不做按季校验,直接走年份搜索+兜底)"""
+        api.tv_search["Fargo"] = lambda params: (
+            [tv_result(60622, "Fargo", first_air_date="2014-04-15")]
+            if params.get("first_air_date_year") is None
+            else []
+        )
+        api.tv_details["60622"] = tv_details(first_air_date="2014-04-15")
+
+        info = tmdb.get_info_from_tmdb(
+            {"query": "Fargo", "first_air_date_year": 2019},
+            season="01",
+            season_year="2019",
+        )
+
+        assert info["tmdb_id"] == "60622"
+        assert info["year_mismatch"] is True
+
+    def test_year_mismatch_movie(self, api, movie_tmdb):
+        """电影同样兜底:年份过滤后无结果,仅按标题能唯一定位"""
+        api.movie_search["Inception"] = lambda params: (
+            [movie_result(27205, "Inception", release_date="2010-07-16")]
+            if params.get("year") is None
+            else []
+        )
+        api.movie_details["27205"] = movie_details(release_date="2010-07-16")
+
+        info = movie_tmdb.get_info_from_tmdb({"query": "Inception", "year": 1999})
+
+        assert info["tmdb_id"] == "27205"
+        assert info["year_mismatch"] is True
+
+    def test_no_year_mismatch_on_normal_path(self, api, tmdb):
+        api.tv_search["Fargo"] = [tv_result(60622, "Fargo")]
+        api.tv_details["60622"] = tv_details(
+            seasons=[season_entry(5, "2023-11-21", 10)]
+        )
+
+        info = tmdb.get_info_from_tmdb(
+            {"query": "Fargo", "first_air_date_year": 2019},
+            season="05",
+            season_year="2023",
+        )
+
+        assert info["tmdb_id"] == "60622"
+        assert info["year_mismatch"] is False
+
+    def test_ambiguous_title_does_not_fall_back(self, api, tmdb):
+        """标题不唯一时不兜底,仍返回空(调用方走 Renaming failed)"""
+        api.tv_search["Fargo"] = lambda params: (
+            [
+                tv_result(60622, "Fargo", first_air_date="2014-04-15"),
+                tv_result(99999, "Fargo", first_air_date="1996-01-01"),
+            ]
+            if params.get("first_air_date_year") is None
+            else []
+        )
+
+        info = tmdb.get_info_from_tmdb(
+            {"query": "Fargo", "first_air_date_year": 2019},
+            season="02",
+            season_year="2020",
+        )
+
+        assert info == {}
+
+    def test_title_not_found_does_not_fall_back(self, api, tmdb):
+        """标题根本搜不到时也不兜底"""
+        api.tv_search["熊出没之神奇宝物2"] = []
+
+        info = tmdb.get_info_from_tmdb(
+            {"query": "熊出没之神奇宝物2", "first_air_date_year": 2026},
+            season="02",
+            season_year="2026",
+        )
+
+        assert info == {}
+
+    def test_fallback_not_used_when_season_lookup_succeeds(self, api, tmdb):
+        """按季校验成功时不应该多打一次仅按标题的查询"""
+        api.tv_search["Fargo"] = [tv_result(60622, "Fargo")]
+        api.tv_details["60622"] = tv_details(
+            seasons=[season_entry(5, "2023-11-21", 10)]
+        )
+
+        tmdb.get_info_from_tmdb(
+            {"query": "Fargo", "first_air_date_year": 2019},
+            season="05",
+            season_year="2023",
+        )
+
+        assert api.tv_search_calls == [{"query": "Fargo"}]
 
 
 # ---------------------------------------------------------------------------
