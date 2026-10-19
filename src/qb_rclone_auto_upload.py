@@ -1244,6 +1244,16 @@ def main(src_dir=""):
                                         "Renaming failed, 需人工处理",
                                     )
                                     continue
+                                # 这个 key 之前是否已经校验通过过(记录里有 tmdb_id)。
+                                # 同一 key 的种子不再重复校验:否则像分集种子(每集一个
+                                # 种子、名字里没有集号)会被拿单个文件的"集号"去跟"整季
+                                # 集数"比 —— TMDB 上刚开播的季只登记了 1 集时必然误报。
+                                season_checked_before = record_usable
+                                # 人工是否已确认过:T 标签只可能来自脚本打标(与
+                                # need_confirm 成对写入)或人工手动添加,而执行到这里
+                                # 说明 need_confirm 已被人工移除 —— 即本人已确认过,
+                                # 不该再打一次。tmdb_id 已由该标签驱动,无需再比对。
+                                manually_confirmed = bool(tmdb_id_tag)
                                 # 季数/集数与 tmdb 不一致时,打标等待人工确认,不做自动处理
                                 if (
                                     query_flag
@@ -1251,6 +1261,8 @@ def main(src_dir=""):
                                     and tmdb_id
                                     and season
                                     and "manual" not in tags
+                                    and not season_checked_before
+                                    and not manually_confirmed
                                     and re.search(r"TVShows|Anime", category)
                                 ):
                                     mismatch = check_tv_season_mismatch(
