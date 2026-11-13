@@ -7,6 +7,11 @@ from src.utils import is_filename_length_gt_255
 
 
 def rename_media(old_path, new_path, dryrun=False, replace=True):
+    if os.path.abspath(old_path) == os.path.abspath(new_path):
+        # 名字没变（如 --force 重跑已处理过的文件）：再往下走会先删掉目标、
+        # 再 os.rename 一个已不存在的源文件，直接丢文件
+        logger.debug(f"Skip renaming {old_path}: same path")
+        return True
     if os.path.exists(new_path):
         if not replace:
             logger.warning(f"{os.path.basename(new_path)} exists in {new_path}")

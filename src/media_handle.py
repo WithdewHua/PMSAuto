@@ -40,6 +40,11 @@ from src.tmdb import TMDB
 from src.utils import dump_json, is_filename_length_gt_255, load_json, send_tg_msg
 
 DEFAULT_EPISODE_REGEX = r"[ep](\d{2,4})(?!\d)"
+# SxxEyy 块（一并取出季号与集号）。剧名里也可能出现「E+数字」（如 GATE24/GATE06），
+# 只能从完整的 SxxEyy 块里取集号，否则会把剧名里的数字当成集数。
+SEASON_EPISODE_REGEX = r"S(\d{1,2})[\.\s_-]?E(\d{1,4})(?!\d)"
+# 没有 SxxEyy 时的集号标记：要求前面不是字母/数字（避免把 GATE24 里的 E24 当成集号）
+EPISODE_MARKER_REGEX = r"(?<![A-Za-z0-9])[ep](\d{2,4})(?!\d)"
 
 
 def parse():
@@ -140,12 +145,26 @@ def get_media_info_from_filename(
 
     if media_type != "movie":
         # get episode of series
-        _regex = regex or DEFAULT_EPISODE_REGEX
-        try:
-            episode = re.search(_regex, filename_pre, re.IGNORECASE).group(1)
-        except Exception:
-            logger.error("No episode number found in file: " + filename_pre)
-            return False
+        episode = None
+        # 优先从 SxxEyy 块取集号；指定了正则时以正则为准
+        if not regex:
+            season_episode_match = re.search(
+                SEASON_EPISODE_REGEX, filename_pre, re.IGNORECASE
+            )
+            if season_episode_match:
+                episode = season_episode_match.group(2)
+        if episode is None:
+            regex_list = (
+                [regex] if regex else [EPISODE_MARKER_REGEX, DEFAULT_EPISODE_REGEX]
+            )
+            for _regex in regex_list:
+                episode_match = re.search(_regex, filename_pre, re.IGNORECASE)
+                if episode_match and episode_match.groups():
+                    episode = episode_match.group(1)
+                    break
+            if episode is None:
+                logger.error("No episode number found in file: " + filename_pre)
+                return False
         logger.debug(f"Got episode {episode}")
 
     # get resolution of video
@@ -497,98 +516,87 @@ def handle_tvshow(
                         _season = "00"
 
                     handled_files += 1
-                    # 原文件中已经包含 tmdb id
+                    # 文件名里已经带 tmdb id：要么是本程序处理过的（ORIGIN_NAME 时原始名跟在后面），
+                    # 要么是外部工具按「剧名 (年份) {tmdb-id}」命名的。此时 SxxEyy 之前的内容
+                    # 不可信（可能是错的剧名/季集），只保留 SxxEyy 之后的部分作为原始文件名，
+                    # 否则重复处理会把旧前缀连同错误一起留在名字里、且无法清除。
+                    season_episode_match = re.search(
+                        SEASON_EPISODE_REGEX, filename_pre, re.IGNORECASE
+                    )
                     if re.search(r"tmdb-\d+", file):
-                        # 替换 tmdb name
-                        new_filename = re.sub(r".*{tmdb-\d+}", tmdb_name, file)
-                        # 替换 season number
-                        new_filename = re.sub(
-                            r"S\d{2}", f"S{_season}", new_filename, count=1
-                        )
-                        # 替换 episode
-                        episode = get_media_info_from_filename(
-                            filename_pre,
-                            media_type=media_type,
-                            regex=regex,
-                            nogroup=nogroup,
-                            group=group,
-                        )[0]
-                        if offset:
-                            episode = str(int(episode) - int(offset)).zfill(
-                                len(episode)
-                            )
-                        new_filename = re.sub(
-                            r"E(\d+)", f"E{episode}", new_filename, count=1
-                        )
-                        if new_filename == file and not force:
-                            logger.warning(
-                                f"{file}'s name does not change, skipping..."
-                            )
-                            continue
-                        if is_filename_length_gt_255(
-                            new_filename, extra_len=15 if CREATE_STRM_FILE else 0
-                        ):
-                            new_filename = new_filename.split(" - ", 1)[1]
-                    else:
-                        (
-                            episode,
-                            web_source,
-                            resolution,
-                            medium,
-                            frame,
-                            codec,
-                            audio,
-                            version,
-                            _group,
-                        ) = get_media_info_from_filename(
-                            filename_pre,
-                            media_type=media_type,
-                            regex=regex,
-                            nogroup=nogroup,
-                            group=group,
-                        )
-                        # new file name with file extension
-                        new_filename = (
-                            tmdb_name
-                            + " - "
-                            + f"S{_season}E{str(int(episode) - int(offset)).zfill(len(episode)).zfill(int(episode_bit))}"
-                        )
-
-                        if version:
-                            new_filename += (
-                                f" - [{version}]"
-                                if "edition-" not in version
-                                else f" - {version}"
-                            )
-                        if not ORIGIN_NAME:
-                            if web_source:
-                                new_filename += f" [{web_source}]"
-                            if resolution:
-                                new_filename += f" [{resolution}]"
-                            if medium:
-                                new_filename += f" [{' '.join(medium)}]"
-                            if frame:
-                                new_filename += f" [{frame}]"
-                            if codec:
-                                new_filename += f" [{' '.join(codec)}]"
-                            if audio:
-                                new_filename += f" [{' '.join(audio)}]"
-                            if _group:
-                                new_filename += f" [{_group}]"
+                        if season_episode_match:
+                            origin_pre = filename_pre[
+                                season_episode_match.end() :
+                            ].lstrip(" -.")
                         else:
-                            new_filename += f" - {filename_pre}"
-
-                        new_filename += f".{filename_suffix}"
-                        # 如果需要创建 strm 文件，因为需要增加 .strm 后缀，文件名长度需要更短一些
-                        # 考虑到神医插件，最大占用 15 字节，offset 取最大 15
-                        if is_filename_length_gt_255(
-                            new_filename, extra_len=15 if CREATE_STRM_FILE else 0
-                        ):
-                            new_filename = (
-                                f"S{_season}E{str(int(episode) - int(offset)).zfill(len(episode)).zfill(int(episode_bit))}"
-                                + " - "
-                                + file
+                            origin_pre = re.sub(
+                                r"^.*?{tmdb-\d+}\s*[-.]?\s*", "", filename_pre
                             )
+                    else:
+                        origin_pre = filename_pre
+
+                    media_info = get_media_info_from_filename(
+                        filename_pre,
+                        media_type=media_type,
+                        regex=regex,
+                        nogroup=nogroup,
+                        group=group,
+                    )
+                    if not media_info:
+                        raise Exception(f"No episode number found in file: {filepath}")
+                    (
+                        episode,
+                        web_source,
+                        resolution,
+                        medium,
+                        frame,
+                        codec,
+                        audio,
+                        version,
+                        _group,
+                    ) = media_info
+                    new_episode = (
+                        str(int(episode) - int(offset))
+                        .zfill(len(episode))
+                        .zfill(int(episode_bit))
+                    )
+                    # new file name with file extension
+                    new_filename = tmdb_name + " - " + f"S{_season}E{new_episode}"
+
+                    if version:
+                        new_filename += (
+                            f" - [{version}]"
+                            if "edition-" not in version
+                            else f" - {version}"
+                        )
+                    if not ORIGIN_NAME:
+                        if web_source:
+                            new_filename += f" [{web_source}]"
+                        if resolution:
+                            new_filename += f" [{resolution}]"
+                        if medium:
+                            new_filename += f" [{' '.join(medium)}]"
+                        if frame:
+                            new_filename += f" [{frame}]"
+                        if codec:
+                            new_filename += f" [{' '.join(codec)}]"
+                        if audio:
+                            new_filename += f" [{' '.join(audio)}]"
+                        if _group:
+                            new_filename += f" [{_group}]"
+                    elif origin_pre:
+                        new_filename += f" - {origin_pre}"
+
+                    new_filename += f".{filename_suffix}"
+                    if new_filename == file and not force:
+                        logger.warning(f"{file}'s name does not change, skipping...")
+                        continue
+                    # 如果需要创建 strm 文件，因为需要增加 .strm 后缀，文件名长度需要更短一些
+                    # 考虑到神医插件，最大占用 15 字节，offset 取最大 15
+                    if is_filename_length_gt_255(
+                        new_filename, extra_len=15 if CREATE_STRM_FILE else 0
+                    ):
+                        new_filename = f"S{_season}E{new_episode} - {file}"
 
                     # 由于 plex 对多层目录支持不好，直接使用一级目录
                     # 已有的保持之前的多层目录
