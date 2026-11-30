@@ -1,5 +1,6 @@
 import os
 import re
+import uuid
 from pathlib import Path
 
 from src.log import logger
@@ -14,11 +15,37 @@ def _is_same_file(old_path, new_path):
         return False
 
 
+def _rename_to_normalized_form(old_path, new_path):
+    """把只差 Unicode 规范化形式(NFC/NFD)的名字真正写成 new_path 的写法
+
+    rclone 挂载(/Media2 等)把两种写法当成同一个文件，一步 os.rename 会被折成
+    no-op，名字仍是原来的写法；而 Plex 按字节比对字幕与视频的文件名，NFD 写法的
+    字幕匹配不上 NFC 写法的视频。借一个中间名断开「同一个文件」的判定。
+    """
+    tmp_path = os.path.join(
+        os.path.dirname(os.path.abspath(new_path)), f".pmsauto-tmp-{uuid.uuid4().hex}"
+    )
+    os.rename(old_path, tmp_path)
+    try:
+        os.rename(tmp_path, new_path)
+    except OSError:
+        os.rename(tmp_path, old_path)  # 回滚，别把文件留在中间名上
+        raise
+
+
 def rename_media(old_path, new_path, dryrun=False, replace=True):
-    if is_same_filename(os.path.abspath(old_path), os.path.abspath(new_path)):
-        # 名字没变（如 --force 重跑已处理过的文件，或只差 NFC/NFD 规范化形式）：
-        # 再往下走会先删掉目标、再 os.rename 一个已不存在的源文件，直接丢文件
+    old_abs, new_abs = os.path.abspath(old_path), os.path.abspath(new_path)
+    if old_abs == new_abs:
+        # 名字（含写法）完全没变，如 --force 重跑已处理过的文件：再往下走会先删掉
+        # 目标、再 os.rename 一个已不存在的源文件，直接丢文件
         logger.debug(f"Skip renaming {old_path}: same path")
+        return True
+    if is_same_filename(old_abs, new_abs):
+        # 只差 NFC/NFD 写法：目标名看似存在，其实命中的就是源文件本身，不能走下面的
+        # 「删目标 + rename」，而是把名字改写成 new_path 的写法
+        if not dryrun:
+            _rename_to_normalized_form(old_path, new_path)
+        logger.info(old_path + " --> " + new_path)
         return True
     if os.path.exists(new_path):
         if _is_same_file(old_path, new_path):
