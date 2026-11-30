@@ -307,3 +307,4 @@ cython_debug/
 settings.py
 data/
 sync.sh
+.pi/tasks
