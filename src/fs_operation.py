@@ -3,16 +3,29 @@ import re
 from pathlib import Path
 
 from src.log import logger
-from src.utils import is_filename_length_gt_255
+from src.utils import is_filename_length_gt_255, is_same_filename
+
+
+def _is_same_file(old_path, new_path):
+    """两个路径是否指向磁盘上同一个文件(大小写/规范化不敏感的文件系统上会命中同一项)"""
+    try:
+        return os.path.samefile(old_path, new_path)
+    except OSError:
+        return False
 
 
 def rename_media(old_path, new_path, dryrun=False, replace=True):
-    if os.path.abspath(old_path) == os.path.abspath(new_path):
-        # 名字没变（如 --force 重跑已处理过的文件）：再往下走会先删掉目标、
-        # 再 os.rename 一个已不存在的源文件，直接丢文件
+    if is_same_filename(os.path.abspath(old_path), os.path.abspath(new_path)):
+        # 名字没变（如 --force 重跑已处理过的文件，或只差 NFC/NFD 规范化形式）：
+        # 再往下走会先删掉目标、再 os.rename 一个已不存在的源文件，直接丢文件
         logger.debug(f"Skip renaming {old_path}: same path")
         return True
     if os.path.exists(new_path):
+        if _is_same_file(old_path, new_path):
+            # 目标名命中的就是源文件本身（rclone 挂载对 NFC/NFD 不敏感，
+            # Windows/macOS 这类大小写不敏感的文件系统同理），删了就是丢文件
+            logger.debug(f"Skip renaming {old_path}: same file as {new_path}")
+            return True
         if not replace:
             logger.warning(f"{os.path.basename(new_path)} exists in {new_path}")
             return True

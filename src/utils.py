@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import threading
 import time
+import unicodedata
 from copy import deepcopy
 from pathlib import Path
 
@@ -216,6 +217,17 @@ def sumarize_tags(ori_tags: list[str], new_tags: list[str]) -> list[str]:
                     logger.info(f"Removing tag {_}")
                     tags.remove(_)
     return list(set(tags).union(new_tags))
+
+
+def is_same_filename(a: str | Path, b: str | Path) -> bool:
+    """比较两个文件名/路径是否指同一个名字(忽略 Unicode 规范化形式差异)
+
+    /Media2 这类 rclone 挂载对 NFC/NFD 不敏感: 两种写法都能查到同一个文件,
+    但 os.listdir/os.walk 拿到的可能是 NFD(如片名里的韩文), 而程序用 TMDB
+    标题拼出来的名字是 NFC。直接比较会被误判成两个不同的文件, 进而在
+    rename_media 里「先删目标再 rename」把源文件本身删掉。
+    """
+    return unicodedata.normalize("NFC", str(a)) == unicodedata.normalize("NFC", str(b))
 
 
 def remove_original_title_from_file(path: str) -> None:

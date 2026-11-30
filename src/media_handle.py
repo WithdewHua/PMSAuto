@@ -37,7 +37,13 @@ from src.settings import (
 )
 from src.ssh_client import check_remote_path_exists
 from src.tmdb import TMDB
-from src.utils import dump_json, is_filename_length_gt_255, load_json, send_tg_msg
+from src.utils import (
+    dump_json,
+    is_filename_length_gt_255,
+    is_same_filename,
+    load_json,
+    send_tg_msg,
+)
 
 DEFAULT_EPISODE_REGEX = r"[ep](\d{2,4})(?!\d)"
 # SxxEyy 块（一并取出季号与集号）。剧名里也可能出现「E+数字」（如 GATE24/GATE06），
@@ -588,7 +594,7 @@ def handle_tvshow(
                         new_filename += f" - {origin_pre}"
 
                     new_filename += f".{filename_suffix}"
-                    if new_filename == file and not force:
+                    if is_same_filename(new_filename, file) and not force:
                         logger.warning(f"{file}'s name does not change, skipping...")
                         continue
                     # 如果需要创建 strm 文件，因为需要增加 .strm 后缀，文件名长度需要更短一些
@@ -783,7 +789,7 @@ def handle_movie(
                     new_filename = re.sub(r".*{tmdb-\d+}", tmdb_name, filename)
                     # 去除不规范命名，会导致 plex 无法扫出
                     new_filename = re.sub(r"[\.\s]?S\d{2}(E\d{1,4})?", "", new_filename)
-                    if new_filename == filename and not force:
+                    if is_same_filename(new_filename, filename) and not force:
                         logger.warning(
                             f"{filename}'s name does not change, skipping..."
                         )
