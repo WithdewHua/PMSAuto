@@ -568,6 +568,31 @@ class TestMainNoYearInName:
         assert result.tagged_tags == [["T27205", "need_confirm"]]
         assert result.uploads == []
 
+    def test_movie_with_missing_release_date_needs_confirm(self, api, run_main):
+        """仅按标题匹配到、但 TMDB 条目缺上映日期时不再报错,而是打 need_confirm
+
+        真实例子:Cruzados.2026.1080p.NF.WEB-DL... 匹配到 tmdb-1516345(没有
+        release_date),原本每轮都“Exception happens while handling torrent”,
+        种子永远无法上传。现在用种子年份命名并交给人工确认。
+        """
+        api.movie_search["Cruzados"] = lambda params: (
+            [] if "year" in params else [movie_result(1516345, "Cruzados")]
+        )
+        api.movie_details["1516345"] = movie_details(
+            title="Cruzados", original_title="Cruzados", release_date=""
+        )
+
+        result = run_main(
+            FakeTorrent(
+                "Cruzados.2026.1080p.NF.WEB-DL.H.264.DDP5.1.Atmos-HHWEB",
+                category="Movies",
+            )
+        )
+
+        assert result.exceptions == []
+        assert result.tagged_tags == [["T1516345", "need_confirm"]]
+        assert result.uploads == []
+
     def test_without_year_ambiguous_title_still_fails(self, api, run_main):
         """标题不唯一时仍走 Renaming failed"""
         api.tv_search["Black Butler"] = [

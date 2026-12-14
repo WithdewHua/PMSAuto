@@ -438,13 +438,24 @@ class TMDB:
         if not tmdb_id:
             logger.error(f"Failed to get tmdb_id for {query_title}")
             return {}
-        tmdb_info = self.get_info_from_tmdb_by_id(tmdb_id)
+        # 种子名里没有年份(year_known=False)时不兜底:没有可信的年份可用,
+        # 保持原有行为(抛异常),交给人工处理。
+        tmdb_info = self.get_info_from_tmdb_by_id(
+            tmdb_id, fallback_year=query_year if year_known else None
+        )
         tmdb_info.update({"tmdb_id": tmdb_id, "year_mismatch": year_mismatch})
 
         return tmdb_info
 
-    def get_info_from_tmdb_by_id(self, tmdb_id: str) -> dict:
-        """Get movies/shows' details using tmdb_id"""
+    def get_info_from_tmdb_by_id(
+        self, tmdb_id: str, fallback_year: str | int | None = None
+    ) -> dict:
+        """Get movies/shows' details using tmdb_id
+
+        fallback_year：TMDB 条目缺少首播/上映日期时用来兜底的年份(通常传种子名里
+        的年份)。新建的 TMDB 条目常常还没填日期，此时整条种子都会因为拿不到名字
+        而反复失败；有种子年份兜底后就能正常命名并入库，月份未知则按当前月份归档。
+        """
         tmdb_name = ""
         tmdb_id = str(tmdb_id)
         # 先从缓存中读取
@@ -455,17 +466,25 @@ class TMDB:
 
         details = self.tmdb_media.details(tmdb_id)
         date = details.release_date if self.is_movie else details.first_air_date
-        date_list = date.split("-")
+        date_list = (date or "").split("-")
         if len(date_list) > 1:
             year, month = date_list[:2]
         else:
             year, month = date_list[0], None
         if not year or not month:
-            self._handle_missing_date_exception()
-            raise Exception("Not found first_air_date")
-
-        # 数据恢复正常后，重置异常窗口
-        self._reset_missing_date_exception_window()
+            if not fallback_year:
+                self._handle_missing_date_exception()
+                raise Exception("Not found first_air_date")
+            # TMDB 缺首播/上映日期:年份用种子年份兜底(已有年份则保留),月份未知
+            # 按当前月份归档,避免后续拼出 MNone 之类的目录名。
+            year = year or str(fallback_year)
+            month = f"{datetime.date.today().month:02d}"
+            logger.warning(
+                f"TMDB 缺少首播/上映日期, 用种子年份兜底: {tmdb_id} -> {year}-{month}"
+            )
+        else:
+            # 数据恢复正常后，重置异常窗口
+            self._reset_missing_date_exception_window()
         original_title = (
             details.original_title if self.is_movie else details.original_name
         )

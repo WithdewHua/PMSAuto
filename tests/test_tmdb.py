@@ -708,6 +708,40 @@ class TestGetInfoFromTmdb:
 
         assert api.tv_search_calls == [{"query": "Fargo"}]
 
+    def test_missing_date_falls_back_to_seed_year(self, api, movie_tmdb):
+        """仅按标题匹配到、但 TMDB 条目缺上映日期时,用种子年份命名而不是抛异常
+
+        真实例子:Cruzados.2026.1080p.NF... 匹配到 tmdb-1516345,该条目没有
+        release_date,原本会让整条种子直接失败。
+        """
+        api.movie_search["Cruzados"] = lambda params: (
+            []
+            if "year" in params
+            else [movie_result(1516345, "Cruzados", release_date="")]
+        )
+        api.movie_details["1516345"] = movie_details(
+            title="Cruzados", original_title="Cruzados", release_date=""
+        )
+
+        info = movie_tmdb.get_info_from_tmdb({"query": "Cruzados", "year": 2026})
+
+        assert info["tmdb_id"] == "1516345"
+        assert info["tmdb_name"] == "Cruzados (2026) {tmdb-1516345}"
+        # 仅按标题匹配 → 仍然要人工确认
+        assert info["year_mismatch"] is True
+
+    def test_missing_date_still_raises_without_seed_year(self, api, movie_tmdb):
+        """种子名里没有年份时没有可信年份可用,保持原有行为(抛异常)"""
+        api.movie_search["Cruzados"] = [
+            movie_result(1516345, "Cruzados", release_date="")
+        ]
+        api.movie_details["1516345"] = movie_details(
+            title="Cruzados", original_title="Cruzados", release_date=""
+        )
+
+        with pytest.raises(Exception, match="Not found first_air_date"):
+            movie_tmdb.get_info_from_tmdb({"query": "Cruzados"}, year_known=False)
+
 
 # ---------------------------------------------------------------------------
 # get_info_from_tmdb:标题里带 aka 时的候选拆分
@@ -989,6 +1023,31 @@ class TestGetInfoFromTmdbById:
         api.movie_details["27205"] = movie_details(release_date="2010")
         with pytest.raises(Exception, match="Not found first_air_date"):
             movie_tmdb.get_info_from_tmdb_by_id("27205")
+
+    def test_missing_date_uses_fallback_year(self, api, movie_tmdb):
+        """TMDB 缺上映日期时用种子年份兜底,月份按当前月份补齐
+
+        否则整条种子都会因为取不到名字而反复失败(如 TMDB 新建条目还没填日期)。
+        """
+        api.movie_details["1516345"] = movie_details(
+            title="Cruzados", original_title="Cruzados", release_date=""
+        )
+        today_month = f"{datetime.date.today().month:02d}"
+
+        info = movie_tmdb.get_info_from_tmdb_by_id("1516345", fallback_year=2026)
+
+        assert info["year"] == "2026"
+        assert info["month"] == today_month
+        assert info["tmdb_name"] == "Cruzados (2026) {tmdb-1516345}"
+
+    def test_missing_month_keeps_tmdb_year(self, api, tmdb):
+        """TMDB 只有年份没有月份时保留 TMDB 的年份,只补月份"""
+        api.tv_details["60622"] = tv_details(first_air_date="2014")
+
+        info = tmdb.get_info_from_tmdb_by_id("60622", fallback_year=2026)
+
+        assert info["year"] == "2014"
+        assert info["month"] == f"{datetime.date.today().month:02d}"
 
 
 # ---------------------------------------------------------------------------
