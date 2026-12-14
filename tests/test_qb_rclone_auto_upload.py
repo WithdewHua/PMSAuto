@@ -223,6 +223,11 @@ class TestCleanTitleForQuery:
             ("30.Rock.S01", "30 Rock"),
             ("Black Butler", "Black Butler"),
             ("Black_Butler_S01", "Black Butler"),
+            ("Fargo.S01E05", "Fargo"),
+            ("Fargo S01E05", "Fargo"),
+            ("Show.E05", "Show"),
+            ("Show.EP05", "Show"),
+            ("Gate24", "Gate24"),
             ("  Black  Butler  ", "Black Butler"),
             ("", ""),
             (None, ""),
@@ -832,10 +837,10 @@ def _episode_names(episodes):
 
 
 class TestMainSeasonMismatch:
-    """季数/集数不一致时打 need_confirm;已校验过或已人工确认的不再重复校验"""
+    """季数/集数不一致时打 wait_tmdb;已校验过或已人工确认的不再重复校验"""
 
     def test_pack_beyond_season_is_flagged(self, api, run_main):
-        """整季包集号超出该季集数:打标等待人工确认,不上传"""
+        """整季包集号超出该季集数:打标等 tmdb 补数据,本轮不上传"""
         _fargo_s01_ten_episodes(api)
         name = "Fargo.S01.2014.1080p.WEB-DL"
         # 12 集的包,TMDB 该季只有 10 集
@@ -844,7 +849,7 @@ class TestMainSeasonMismatch:
         result = run_main(torrent, files=_episode_names(range(1, 13)))
 
         assert result.exceptions == []
-        assert result.tagged_tags == [["T60622", "S01", "need_confirm"]]
+        assert result.tagged_tags == [["T60622", "S01", "wait_tmdb"]]
         assert result.uploads == []
         assert any("exceeds" in text for text in result.tg_texts)
 
@@ -897,11 +902,11 @@ class TestMainSeasonMismatch:
         )
 
         assert result.exceptions == []
-        assert result.tagged_tags == [["T60622", "S01", "need_confirm"]]
+        assert result.tagged_tags == [["T60622", "S01", "wait_tmdb"]]
         assert result.uploads == []
 
     def test_confirmed_torrent_skips_season_check(self, api, run_main):
-        """人工确认后(T 标签已在、need_confirm 已移除)直接上传,不反复打标"""
+        """人工确认后(T 标签已在、wait_tmdb 已移除)直接上传,不反复打标"""
         _fargo_s01_ten_episodes(api)
         name = "Fargo.S01.2014.1080p.WEB-DL"
         torrent = FakeTorrent(
@@ -923,7 +928,7 @@ class TestMainSeasonMismatch:
 
         校验判据是"文件里的最大集号 > 该季集数",对整季包成立;对单集种子则把
         "这一集的集号"当成了"这一季的集数"。新剧首播时(TMDB 只登记 1 集)第一个
-        到达的分集种子会被误报一次,人工确认后即通过(见上一个用例)。
+        到达的分集种子会被误报一次,TMDB 补上集数后自动重试通过(见后面的用例)。
         """
         _fargo_s01_ten_episodes(api)
         name = "Fargo.S01.2014.1080p.WEB-DL"
@@ -932,5 +937,142 @@ class TestMainSeasonMismatch:
         result = run_main(torrent, files=_episode_names([12]))
 
         assert result.exceptions == []
-        assert result.tagged_tags == [["T60622", "S01", "need_confirm"]]
+        assert result.tagged_tags == [["T60622", "S01", "wait_tmdb"]]
         assert result.uploads == []
+
+    def test_wait_tmdb_retries_when_tmdb_catches_up(self, api, run_main):
+        """TMDB 补上集数后自动去掉 wait_tmdb 标签并正常上传,无需人工处理"""
+        _fargo_s01_ten_episodes(api)
+        api.tv_details["60622"] = tv_details(
+            first_air_date="2014-04-15",
+            seasons=[season_entry(1, "2014-04-15", 12)],
+        )
+        name = "Fargo.S01.2014.1080p.WEB-DL"
+        torrent = FakeTorrent(
+            name,
+            tags="A-test, T60622, S01, wait_tmdb",
+            files=_episode_files(name, range(1, 13)),
+        )
+
+        result = run_main(torrent, files=_episode_names(range(1, 13)))
+
+        assert result.exceptions == []
+        assert result.qbt.removed_tags == [(torrent.hash, "wait_tmdb")]
+        assert result.tagged_tags == [["up_done"]]
+        assert result.upload_dests == [
+            "GD-TVShows2:/Inbox/TVShows/Fargo (2014) {tmdb-60622}/Season 01"
+        ]
+
+    def test_wait_tmdb_keeps_waiting_when_still_mismatched(self, api, run_main):
+        """TMDB 还没补上时继续等:不重复打标、不通知、不上传"""
+        _fargo_s01_ten_episodes(api)
+        name = "Fargo.S01.2014.1080p.WEB-DL"
+        torrent = FakeTorrent(
+            name,
+            tags="A-test, T60622, S01, wait_tmdb",
+            files=_episode_files(name, range(1, 13)),
+        )
+
+        result = run_main(torrent, files=_episode_names(range(1, 13)))
+
+        assert result.exceptions == []
+        assert result.qbt.removed_tags == []
+        assert result.tagged_tags == []
+        assert result.uploads == []
+        assert result.tg_texts == []
+
+    def test_wait_tmdb_without_t_s_tag_keeps_waiting(self, api, run_main):
+        """wait_tmdb 标签不全(没有 T/S)时无从校验,保持现状等人工处理"""
+        _fargo_s01_ten_episodes(api)
+        name = "Fargo.S01.2014.1080p.WEB-DL"
+        torrent = FakeTorrent(
+            name,
+            tags="A-test, wait_tmdb",
+            files=_episode_files(name, range(1, 13)),
+        )
+
+        result = run_main(torrent, files=_episode_names(range(1, 13)))
+
+        assert result.exceptions == []
+        assert result.qbt.removed_tags == []
+        assert result.tagged_tags == []
+        assert result.uploads == []
+
+    def test_successful_upload_remembers_season(self, api, run_main):
+        """上传成功后记下这一季,之后同季再有集号超出就不再打标"""
+        _fargo_s01_ten_episodes(api)
+        name = "Fargo.S01.2014.1080p.WEB-DL"
+        torrent = FakeTorrent(name, files=_episode_files(name, range(1, 6)))
+
+        result = run_main(torrent, files=_episode_names(range(1, 6)))
+
+        assert result.exceptions == []
+        assert result.uploaded_seasons == ["TVShows_Fargo_2014_S01_DL"]
+
+    def test_uploaded_season_allows_episode_overflow(self, api, run_main):
+        """这一季已经上传过:集号超出只是 tmdb 没更新,直接放行不再等"""
+        _fargo_s01_ten_episodes(api)
+        name = "Fargo.S01.2014.1080p.WEB-DL"
+        torrent = FakeTorrent(name, files=_episode_files(name, range(1, 13)))
+
+        result = run_main(
+            torrent,
+            files=_episode_names(range(1, 13)),
+            uploaded_seasons=["TVShows_Fargo_2014_S01_DL"],
+        )
+
+        assert result.exceptions == []
+        assert result.tagged_tags == [["up_done"]]
+        assert result.upload_dests == [
+            "GD-TVShows2:/Inbox/TVShows/Fargo (2014) {tmdb-60622}/Season 01"
+        ]
+
+    def test_wait_tmdb_released_when_season_already_uploaded(self, api, run_main):
+        """wait_tmdb 的种子所属季已上传过:直接去掉标签上传,不等 tmdb"""
+        _fargo_s01_ten_episodes(api)
+        name = "Fargo.S01.2014.1080p.WEB-DL"
+        torrent = FakeTorrent(
+            name,
+            tags="A-test, T60622, S01, wait_tmdb",
+            files=_episode_files(name, range(1, 13)),
+        )
+
+        result = run_main(
+            torrent,
+            files=_episode_names(range(1, 13)),
+            uploaded_seasons=["TVShows_Fargo_2014_S01_DL"],
+        )
+
+        assert result.exceptions == []
+        assert result.qbt.removed_tags == [(torrent.hash, "wait_tmdb")]
+        assert result.tagged_tags == [["up_done"]]
+
+    def test_per_episode_name_with_year_is_queryable(self, api, run_main):
+        """名字里带集号又带年份的种子:查 TMDB 时要去掉集号,否则必然匹配不到"""
+        _fargo_s01_ten_episodes(api)
+        name = "Fargo.S01E05.2014.1080p.WEB-DL"
+        torrent = FakeTorrent(name, files=_episode_files(name, [5]))
+
+        result = run_main(torrent, files=_episode_names([5]))
+
+        assert result.exceptions == []
+        assert api.tv_search_calls == [{"query": "Fargo", "first_air_date_year": 2014}]
+        assert result.tagged_tags == [["up_done"]]
+
+    def test_per_episode_torrent_shares_season_key(self, api, run_main):
+        """带集号的分集种子命中同一季的 key:这一季上传过就直接放行"""
+        _fargo_s01_ten_episodes(api)
+        name = "Fargo.S01E12.2014.1080p.WEB-DL"
+        torrent = FakeTorrent(name, files=_episode_files(name, [12]))
+
+        result = run_main(
+            torrent,
+            files=_episode_names([12]),
+            uploaded_seasons=["TVShows_Fargo_2014_S01_DL"],
+        )
+
+        assert result.exceptions == []
+        assert result.tagged_tags == [["up_done"]]
+        assert result.upload_dests == [
+            "GD-TVShows2:/Inbox/TVShows/Fargo (2014) {tmdb-60622}/Season 01"
+        ]

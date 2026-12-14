@@ -285,3 +285,38 @@ class TestMediaInfoMatchKey:
         movie = parse("Some.Thing.2022.1080p.mkv", category="Movies")
 
         assert tv.media_info_match_key != movie.media_info_match_key
+
+
+# ---------------------------------------------------------------------------
+# season_match_key:去掉集号的季级 key
+# ---------------------------------------------------------------------------
+
+
+class TestSeasonMatchKey:
+    def test_episode_torrent_shares_key_with_season_pack(self):
+        """分集种子与整季包落到同一个季级 key 上"""
+        pack = parse("Fargo.S01.2014.1080p.WEB-DL")
+        episode = parse("Fargo.S01E05.2014.1080p.WEB-DL")
+
+        assert pack.season_match_key == episode.season_match_key
+        # 主 key 仍然各是各的(不能改,否则已有记录会失配)
+        assert pack.media_info_match_key != episode.media_info_match_key
+
+    def test_different_episodes_share_key(self):
+        e05 = parse("Fargo.S01E05.2014.1080p.WEB-DL")
+        e09 = parse("Fargo.S01E09.2014.1080p.WEB-DL")
+
+        assert e05.season_match_key == e09.season_match_key
+
+    def test_different_release_group_is_not_shared(self):
+        """不同发布组不共用:放行范围不能无限扩大"""
+        a = parse("Fargo.S01E05.2014.1080p.WEB-DL-GRP")
+        b = parse("Fargo.S01E05.2014.1080p.WEB-DL-OTHER")
+
+        assert a.season_match_key != b.season_match_key
+
+    def test_digits_in_title_are_not_stripped(self):
+        """标题里的数字(如 Gate24)不能被当成集号去掉"""
+        parsed = parse("Gate24.2014.1080p.WEB-DL")
+
+        assert "Gate24" in parsed.season_match_key

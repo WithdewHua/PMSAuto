@@ -137,12 +137,15 @@ class _FakeTime:
 class MainResult:
     """一轮 ``main()`` 的结果"""
 
-    def __init__(self, qbt, uploads, tg_msgs, exceptions, media_handle_calls):
+    def __init__(
+        self, qbt, uploads, tg_msgs, exceptions, media_handle_calls, season_cache=None
+    ):
         self.qbt = qbt
         self.uploads = uploads
         self.tg_msgs = tg_msgs
         self.exceptions = exceptions
         self.media_handle_calls = media_handle_calls
+        self.season_cache = season_cache
 
     @property
     def tagged_tags(self):
@@ -171,6 +174,13 @@ class MainResult:
         """传给 media_handle 的源路径"""
         return [call["path"] for call in self.media_handle_calls]
 
+    @property
+    def uploaded_seasons(self):
+        """被记为"已上传过"的剧集+季 key"""
+        if self.season_cache is None:
+            return []
+        return [key for key, _ in self.season_cache.items()]
+
 
 def make_run_main(monkeypatch, tmp_path):
     """构造一个"跑一轮 ``main()``"的函数
@@ -186,6 +196,7 @@ def make_run_main(monkeypatch, tmp_path):
         torrents: 一个 FakeTorrent 或它们的列表
         files: ``get_file_list`` 返回的文件列表(默认 3 个 E0x.mkv)
         records: 预先写入 MEDIA_INFO_CACHE 的记录 ``{key: {...}}``
+        uploaded_seasons: 预先记为"已上传过"的季级 key(去集号的 media_info key)
         now: 假时钟的当前时间(用于测试 60 秒最小限制)
         src_dir: 传给 ``main(src_dir=...)``,形如 ``/host:/container``
         get_file_list: 覆盖 ``get_file_list``(可以返回 ``(False, ...)``)
@@ -201,6 +212,7 @@ def make_run_main(monkeypatch, tmp_path):
         *,
         files=None,
         records=None,
+        uploaded_seasons=None,
         now=1_000_000.0,
         src_dir="",
         get_file_list=None,
@@ -248,6 +260,13 @@ def make_run_main(monkeypatch, tmp_path):
         if records:
             cache.update(records)
         monkeypatch.setattr(app, "MEDIA_INFO_CACHE", cache)
+        # "已上传过的季"同样按测试隔离,否则上一个测试的记录会把本测试的种子放行
+        season_cache = SQLiteCache(
+            tmp_path / "uploaded_season.sqlite3", table_name="uploaded_season"
+        )
+        for season_match_key in uploaded_seasons or []:
+            season_cache.set(season_match_key, True)
+        monkeypatch.setattr(app, "UPLOADED_SEASON_CACHE", season_cache)
         # to_handle_media.json 也按 DATA_DIR 落盘,必须一起隔离,
         # 否则上一个测试留下的待重试记录会被下一轮 main() 重新处理
         monkeypatch.setattr(app, "DATA_DIR", str(tmp_path))
@@ -278,6 +297,8 @@ def make_run_main(monkeypatch, tmp_path):
                 except OSError:
                     pass
 
-        return MainResult(qbt, uploads, tg_msgs, exceptions, media_handle_calls)
+        return MainResult(
+            qbt, uploads, tg_msgs, exceptions, media_handle_calls, season_cache
+        )
 
     return _run

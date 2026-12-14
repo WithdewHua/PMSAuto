@@ -53,6 +53,14 @@ MEDIA_INFO_CACHE = SQLiteCache(
         os.path.join(DATA_DIR, "media_info.cache.bak"),
     ],
 )
+# 已经成功上传过的「季级 key」(去集号的 media_info key)。同一季之后再出现
+# 集号超出 tmdb 登记的集数,说明只是 tmdb 数据滞后(这一季的结构已经被验证过),
+# 不再打标等人工处理。用去掉集号的 media_info key 而不是 tmdb_id+季,
+# 是为了不把别的种子(不同发布组/不同剧集)一起放行。
+UPLOADED_SEASON_CACHE = SQLiteCache(
+    os.path.join(DATA_DIR, "media_info.sqlite3"),
+    table_name="uploaded_season",
+)
 
 NSFW_FILTER_STATES = {
     "downloading",
@@ -81,7 +89,11 @@ VIDEO_FILE_SUFFIXES = (
 EPISODE_REGEX = r"[ep](\d{2,4})(?!\d)"
 # 种子名中的年份。要求前后是分隔符,避免匹配到 1920x1080 这类分辨率
 TORRENT_YEAR_REGEX = re.compile(r"(?:^|[\.\s\[\(])((?:19|20)\d{2})(?=[\.\s\]\)]|$)")
-# 季数/集数与 tmdb 不一致时打上的标签,人工确认后手动移除
+# 季数/集数与 tmdb 暂时对不上(如新集刚出、tmdb 还没登记)时打上的标签。
+# 每轮都会重新校验:tmdb 补上数据、或该季已有内容上传成功(说明季结构没问题),
+# 都会自动移除标签并正常上传,不需要人工处理
+WAIT_TMDB_TAG = "wait_tmdb"
+# 匹配结果可疑(如仅按标题匹配到 tmdb)时打上的标签,人工确认后手动移除
 NEED_CONFIRM_TAG = "need_confirm"
 
 # upload_to_gdrive 的返回值
@@ -110,6 +122,9 @@ class ParsedTorrentName:
     query_flag: bool
     year_mismatch: bool
     media_info_match_key: str
+    # 去掉集号后的 media_info key:同一季的分集种子与整季包共用这个 key,
+    # 用来判断"这一季已经上传过"(见 UPLOADED_SEASON_CACHE)
+    season_match_key: str
 
 
 def get_year_from_torrent_name(name: str) -> str:
@@ -127,13 +142,19 @@ def clean_title_for_query(name: str) -> str:
 
     非动漫分支在没有年份时只能从种子名里截标题,会得到 ``Black.Butler.S01``
     这种形式:点分隔 + 结尾带季数标记,直接查 TMDB 匹配不上。季数已经单独作为
-    ``season`` 传给查询,所以这里把结尾的季数标记去掉。
+    ``season`` 传给查询,所以这里把结尾的季数标记去掉。带集号的
+    ``Fargo.S01E05`` 同理:集号已经体现在文件里,留在标题里只会查不到。
 
     注意:只能用于查询,不能改动 ``name`` 本身 —— ``name`` 参与
     ``media_info_match_key`` 的拼接,改了会让已有记录失配。
     """
+    # 去掉结尾的集号(S01E05 / E05 / EP05),集号前必须是分隔符,
+    # 避免把 Gate24 这类标题里的数字当成集号
+    cleaned = re.sub(
+        r"[\s._](?:[sS]\d{1,2})?[eE][pP]?\d{1,4}(?:v\d)?$", " ", name or ""
+    )
     # 去掉结尾的季数标记(与匹配到年份的分支保持一致)
-    cleaned = re.sub(r"[\s._][sS]\d{1,2}[\s._]?$", " ", name or "")
+    cleaned = re.sub(r"[\s._][sS]\d{1,2}[\s._]?$", " ", cleaned)
     return re.sub(r"[\s._]+", " ", cleaned).strip()
 
 
@@ -164,6 +185,10 @@ def check_tv_season_mismatch(tmdb, tmdb_id, season, torrent, is_anime=False) -> 
     返回不一致的原因,一致时返回空字符串。常见的不一致情况:
     1. tmdb 中只有一季,但种子名分成了多季;
     2. tmdb 中有多季,但种子把多季合并成了一季(集号超出该季的集数)。
+
+    注意:同一个 ``media_info_match_key`` 已经有记录(说明这一季之前已经查过
+    tmdb 并处理过)、或者该季已经成功上传过时,不会走到这里 —— 调用方直接
+    跳过校验。
     """
     season = str(season).strip()
     if not season:
@@ -201,6 +226,61 @@ def check_tv_season_mismatch(tmdb, tmdb_id, season, torrent, is_anime=False) -> 
         )
 
     return ""
+
+
+def remember_uploaded_season(season_match_key: str):
+    """记下这一季(按去掉集号的 media_info key)已经成功上传过"""
+    if not season_match_key:
+        return
+    UPLOADED_SEASON_CACHE.set(season_match_key, True)
+    logger.info(f"Remember uploaded season: {season_match_key}")
+
+
+def is_season_uploaded_before(season_match_key: str) -> bool:
+    """这一季之前是否已经成功上传过
+
+    key 是去掉集号的 media_info key:同剧同季、同发布组的种子才算同一季,
+    不会因为 tmdb_id + 季数相同就把别的种子一起放行。
+    """
+    if not season_match_key:
+        return False
+    return UPLOADED_SEASON_CACHE.contains(season_match_key)
+
+
+def resolve_wait_tmdb(
+    qbt_client, tmdb, torrent, tags, category, season_match_key=""
+) -> bool:
+    """重新校验打了 ``wait_tmdb`` 标签的种子
+
+    返回 True 表示可以放行(季数/集数现在与 tmdb 一致,或这一季已经上传成功过),
+    标签已移除;返回 False 表示仍然不一致,本轮继续等 tmdb 补上数据。
+    """
+    tag_text = ", ".join(tags)
+    tmdb_id_tag = re.search(r"T(\d+)", tag_text)
+    season_tag = re.search(r"S(\d{2})", tag_text)
+    if not tmdb_id_tag or not season_tag:
+        # 标签不全(如人工改过)就无从校验,保持现状
+        logger.info(
+            f"{torrent.name}: {WAIT_TMDB_TAG} tag without T/S tag, keep waiting"
+        )
+        return False
+
+    mismatch = check_tv_season_mismatch(
+        tmdb,
+        tmdb_id_tag.group(1),
+        season_tag.group(1),
+        torrent,
+        is_anime=bool(re.search(r"Anime", category)),
+    )
+    if mismatch and not is_season_uploaded_before(season_match_key):
+        logger.info(
+            f"{torrent.name}: still mismatched with tmdb ({mismatch}), keep waiting"
+        )
+        return False
+
+    qbt_client.torrents_remove_tags(tags=WAIT_TMDB_TAG, torrent_hashes=torrent.hash)
+    logger.info(f"{torrent.name}: released, removed {WAIT_TMDB_TAG} tag and continue")
+    return True
 
 
 def parse():
@@ -395,6 +475,19 @@ def parse_torrent_name(torrent, category, tags):
         media_info_match_key += f"_S{season}"
     if not is_movie and release_group:
         media_info_match_key += f"_{release_group}"
+    # 去掉名字里的集号(如 "Fargo S01E05" -> "Fargo"),让同一季的分集种子
+    # 与整季包落到同一个季级 key 上。集号前必须是分隔符,避免误伤
+    # "Gate24" 这种名字里的数字。
+    season_name = re.sub(
+        r"[\s._](?:[Ss]\d{1,2})?[Ee][Pp]?\d{1,4}(?:v\d)?$", "", name or ""
+    ).strip()
+    season_match_key = f"{category}_{season_name}"
+    if year:
+        season_match_key += f"_{year}"
+    if season:
+        season_match_key += f"_S{season}"
+    if not is_movie and release_group:
+        season_match_key += f"_{release_group}"
     logger.debug(f"{media_info_match_key=}")
     return ParsedTorrentName(
         name=name,
@@ -409,6 +502,7 @@ def parse_torrent_name(torrent, category, tags):
         query_flag=query_flag,
         year_mismatch=year_mismatch,
         media_info_match_key=media_info_match_key,
+        season_match_key=season_match_key,
     )
 
 
@@ -771,7 +865,7 @@ def query_tmdb_by_name(
                     if is_movie:
                         tmdb_info = tmdb.get_info_from_tmdb(
                             {
-                                "query": name,
+                                "query": clean_title_for_query(name),
                                 "year": int(year),
                             },
                             year_deviation=movie_year_deviation,
@@ -779,7 +873,7 @@ def query_tmdb_by_name(
                     else:
                         tmdb_info = tmdb.get_info_from_tmdb(
                             {
-                                "query": name,
+                                "query": clean_title_for_query(name),
                                 "first_air_date_year": int(year),
                             },
                             year_deviation=tv_year_deviation,
@@ -960,6 +1054,7 @@ def main(src_dir=""):
                         query_flag = parsed.query_flag
                         year_mismatch = parsed.year_mismatch
                         media_info_match_key = parsed.media_info_match_key
+                        season_match_key = parsed.season_match_key
                         # get media info cache
                         media_info = MEDIA_INFO_CACHE
 
@@ -1033,6 +1128,19 @@ def main(src_dir=""):
                             tmdb_name = ""
                             tmdb_id = None
                             with TMDB(movie=is_movie) as tmdb:
+                                # 季集数暂时对不上而打标的种子:每轮重新校验,
+                                # tmdb 补上数据后自动去掉标签继续正常上传
+                                if WAIT_TMDB_TAG in tags:
+                                    if not resolve_wait_tmdb(
+                                        qbt_client,
+                                        tmdb,
+                                        torrent,
+                                        tags,
+                                        category,
+                                        season_match_key,
+                                    ):
+                                        continue
+                                    tags = [tag for tag in tags if tag != WAIT_TMDB_TAG]
                                 # get media info from file
                                 local_record = False
                                 write_record = True
@@ -1263,6 +1371,7 @@ def main(src_dir=""):
                                     and "manual" not in tags
                                     and not season_checked_before
                                     and not manually_confirmed
+                                    and not is_season_uploaded_before(season_match_key)
                                     and re.search(r"TVShows|Anime", category)
                                 ):
                                     mismatch = check_tv_season_mismatch(
@@ -1273,25 +1382,27 @@ def main(src_dir=""):
                                         is_anime=bool(re.search(r"Anime", category)),
                                     )
                                     if mismatch:
-                                        confirm_tags = [
+                                        wait_tags = [
                                             f"T{tmdb_id}",
                                             f"S{str(season).zfill(2)}",
-                                            NEED_CONFIRM_TAG,
+                                            WAIT_TMDB_TAG,
                                         ]
                                         logger.warning(
                                             f"{torrent.name}: {mismatch}, tagging "
-                                            f"{', '.join(confirm_tags)} and waiting for "
-                                            f"manual confirmation"
+                                            f"{', '.join(wait_tags)} and waiting for "
+                                            f"tmdb to catch up"
                                         )
                                         qbt_client.torrents_add_tags(
-                                            tags=confirm_tags,
+                                            tags=wait_tags,
                                             torrent_hashes=torrent.hash,
                                         )
                                         notifier.add(
-                                            "confirm",
+                                            "notice",
                                             torrent.name,
                                             f"季数/集数与 TMDB 不一致: {mismatch}; "
-                                            f"已打上 {', '.join(confirm_tags)}",
+                                            f"已打上 {', '.join(wait_tags)}, "
+                                            f"该季上传成功过或 TMDB 补上数据后"
+                                            f"会自动重试",
                                         )
                                         continue
                                 # add season info for tvshows
@@ -1375,6 +1486,14 @@ def main(src_dir=""):
                             )
                             if upload_status == UPLOAD_SKIP:
                                 continue
+                            # 这一季已经上传成功了:之后同季再有集号超出 tmdb 登记的
+                            # 集数,就只是 tmdb 数据滞后,不再打标等人工处理
+                            if (
+                                upload_status == UPLOAD_DONE
+                                and season_match_key
+                                and re.search(r"TVShows|Anime", category)
+                            ):
+                                remember_uploaded_season(season_match_key)
                             # UPLOAD_FAILED 时也要继续整理本地文件(既有行为)
 
                             handle_flag = True
